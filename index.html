@@ -349,9 +349,13 @@ async function detectOn(canvas, ox, oy, sx, sy, W, H) {
   const opts = new faceapi.SsdMobilenetv1Options({ minConfidence: 0.3, maxResults: 100 });
   const res = await faceapi.detectAllFaces(canvas, opts).withFaceLandmarks(true).withFaceDescriptors();
   return res.map((r) => {
-    const b = r.detection.box;
+    const b = r.detection.box, P = r.landmarks.positions;
+    // how far the face is turned: nose position between the eyes (0 = looking at the camera)
+    const avg = (i0, i1) => { let x = 0; for (let i = i0; i <= i1; i++) x += P[i].x; return x / (i1 - i0 + 1); };
+    const le = avg(36, 41), re = avg(42, 47);
+    const yaw = (P[30].x - (le + re) / 2) / (Math.abs(re - le) || 1);
     return { x: (ox + b.x * sx) / W, y: (oy + b.y * sy) / H, w: (b.width * sx) / W, h: (b.height * sy) / H,
-             s: r.detection.score, d: r.descriptor };
+             s: r.detection.score, d: r.descriptor, yaw };
   }).filter((d) => d.w > 0.004 && d.h > 0.004);
 }
 
@@ -386,7 +390,7 @@ function containsMost(a, b) {
 }
 
 // ---------- tracking ----------
-const MAX_GAP = 1.2;   // seconds a face may be missed and still count as the same appearance
+const MAX_GAP = 1.6;   // seconds a face may be missed (hand in front, turned away) and still count as the same appearance
 let nextTrackId = 1;
 
 function predict(tr, t) {
@@ -407,6 +411,9 @@ function makeThumb(d) {
   return c.toDataURL('image/jpeg', 0.82);
 }
 
+// A face "fingerprint" is only meaningful for a face that is big enough, clear and roughly frontal.
+// Tiny, blurred or turned faces (and things that aren't faces) all get similar, meaningless fingerprints.
+const reliable = (d) => d.w * (S.detW || 1280) >= 40 && d.s >= 0.6 && Math.abs(d.yaw || 0) < 0.35;
 const median = (arr) => { const a = arr.slice().sort((x, y) => x - y); return a.length ? a[a.length >> 1] : 0; };
 // Match this scan's faces to the faces we are following. Position decides first (in a crowd, people
 // stay in their place); the face "fingerprint" only has to roughly agree, and decides when two are close.
@@ -430,15 +437,16 @@ function assign(dets, t, cut) {
       const pr = shifted[ti], o = iou(pr, d);
       const cd = Math.hypot((pr.x + pr.w / 2) - (d.x + d.w / 2), (pr.y + pr.h / 2) - (d.y + d.h / 2)) / Math.max(pr.w, d.w);
       if (o < 0.15 && cd > 0.6) return;                        // not where this face should be
-      const dd = Math.min(dist(recents[ti], d.d), dist(tr.mean, d.d) + 0.05);
-      if (dd > 0.75) return;                                    // clearly someone else
+      const dd = (reliable(d) && recents[ti]) ? Math.min(dist(recents[ti], d.d), dist(tr.mean, d.d) + 0.05) : null;  // null: can't tell by looks
       cands.push({ di, ti, o, cd, dd });
     });
     // two faces close together: then the fingerprint has to agree well
     const crowded = cands.filter((c) => c.o > 0.2 || c.cd < 0.5).length > 1;
+    const ddv = (c) => (c.dd === null ? 0.45 : c.dd);
     for (const c of cands) {
-      if (crowded && c.dd > 0.5) continue;
-      pairs.push({ di, ti: c.ti, cost: (1 - c.o) + 0.6 * Math.min(1, c.cd) + 1.2 * Math.max(0, c.dd - 0.35) });
+      if (crowded && (c.dd === null ? c.o < 0.35 : c.dd > 0.5)) continue;   // someone else is close: need a clear match
+      if (!crowded && c.dd !== null && c.dd > 0.75 && c.o < 0.4) continue;  // different looks AND not clearly the same spot
+      pairs.push({ di, ti: c.ti, cost: (1 - c.o) + 0.6 * Math.min(1, c.cd) + 1.2 * Math.max(0, ddv(c) - 0.35) });
     }
   });
   pairs.sort((a, b) => a.cost - b.cost);
@@ -458,20 +466,24 @@ function assign(dets, t, cut) {
 }
 
 function addToTrack(tr, d, t) {
-  tr.pts.push({ t, x: d.x, y: d.y, w: d.w, h: d.h, s: d.s, d: d.d });
+  const rel = reliable(d);
+  tr.pts.push({ t, x: d.x, y: d.y, w: d.w, h: d.h, s: d.s, d: d.d, yaw: d.yaw, rel });
   tr.lastT = t; tr.maxS = Math.max(tr.maxS, d.s);
-  const wgt = d.s;
-  for (let i = 0; i < 128; i++) tr.sum[i] += d.d[i] * wgt;
-  tr.n += wgt;
-  for (let i = 0; i < 128; i++) tr.mean[i] = tr.sum[i] / tr.n;
+  if (rel) {
+    tr.relN = (tr.relN || 0) + 1;
+    for (let i = 0; i < 128; i++) tr.sum[i] += d.d[i] * d.s;
+    tr.n += d.s;
+    for (let i = 0; i < 128; i++) tr.mean[i] = tr.sum[i] / tr.n;
+  }
   const q = d.s * Math.sqrt(d.w * d.h);  // prefer confident, large faces for the thumbnail
   if (q > tr.thumbScore) { tr.thumbScore = q; tr.thumb = makeThumb(d); tr.thumbT = t; }
 }
 // average descriptor of the last few detections (follows gradual changes in light / angle)
 function recentDesc(pts, n = 6) {
-  const m = new Float32Array(128), from = Math.max(0, pts.length - n);
-  for (let i = from; i < pts.length; i++) for (let k = 0; k < 128; k++) m[k] += pts[i].d[k];
-  for (let k = 0; k < 128; k++) m[k] /= (pts.length - from);
+  const m = new Float32Array(128); let c = 0;
+  for (let i = pts.length - 1; i >= 0 && c < n; i--) { if (!pts[i].rel) continue; for (let k = 0; k < 128; k++) m[k] += pts[i].d[k]; c++; }
+  if (!c) return null;
+  for (let k = 0; k < 128; k++) m[k] /= c;
   return m;
 }
 
@@ -479,11 +491,14 @@ function recentDesc(pts, n = 6) {
 function trackFromPts(pts, parent) {
   const tr = { id: nextTrackId++, pts, sum: new Float32Array(128), n: 0, mean: new Float32Array(128),
                lastT: pts[pts.length - 1].t, thumb: null, thumbScore: -1, thumbT: -1, override: null, person: null, maxS: 0 };
+  tr.relN = 0;
   for (const q of pts) {
+    tr.maxS = Math.max(tr.maxS, q.s);
+    if (!q.rel) continue;
     for (let i = 0; i < 128; i++) tr.sum[i] += q.d[i] * q.s;
-    tr.n += q.s; tr.maxS = Math.max(tr.maxS, q.s);
+    tr.n += q.s; tr.relN++;
   }
-  for (let i = 0; i < 128; i++) tr.mean[i] = tr.sum[i] / tr.n;
+  if (tr.n) for (let i = 0; i < 128; i++) tr.mean[i] = tr.sum[i] / tr.n;
   if (parent && pts.some((q) => q.t === parent.thumbT)) { tr.thumb = parent.thumb; tr.thumbScore = parent.thumbScore; tr.thumbT = parent.thumbT; }
   return tr;
 }
@@ -494,7 +509,7 @@ function splitTracks() {
     if (p.length < 2) { out.push(tr); continue; }
     const segs = []; let cur = [p[0]];
     for (let i = 1; i < p.length; i++) {
-      const m = recentDesc(cur, 8), di = dist(p[i].d, m);
+      const m = p[i].rel ? recentDesc(cur, 8) : null, di = m ? dist(p[i].d, m) : 0;
       if (di > 0.55) {
         const dn = i + 1 < p.length ? dist(p[i + 1].d, m) : di;
         if (dn > 0.5) { segs.push(cur); cur = [p[i]]; continue; }   // identity changed: start a new appearance
@@ -559,11 +574,14 @@ function groupPeople() {
     const s0 = B.pts[0];
     const cands = tracks.filter((A) => A !== B && !used.has(A)).map((A) => {
       const e = A.pts[A.pts.length - 1], gap = s0.t - e.t;
-      if (gap <= 0 || gap > 1.5) return null;
+      if (gap <= 0 || gap > 2.5) return null;
       const [ax, ay] = ctr(e), [bx, by] = ctr(s0);
-      return { A, d: Math.hypot(ax - bx, ay - by) / Math.max(e.w, s0.w), dd: dist(A.mean, B.mean) };
+      return { A, d: Math.hypot(ax - bx, ay - by) / Math.max(e.w, s0.w), dd: A.relN && B.relN ? dist(A.mean, B.mean) : null };
     }).filter((c) => c && c.d < 1.2).sort((a, b) => a.d - b.d);
-    if (!cands.length || cands[0].d > 0.8 || cands[0].dd > 0.6) continue;
+    if (!cands.length) continue;
+    const c0 = cands[0], gap0 = s0.t - c0.A.pts[c0.A.pts.length - 1].t;
+    // can't compare looks: only very close in place and time; with looks: a bit more room
+    if (c0.dd === null ? (c0.d > 0.6 || gap0 > 1.6) : (c0.d > 0.9 || c0.dd > 0.6)) continue;
     if (cands.length > 1 && cands[1].d < cands[0].d * 1.6) continue;   // two possible: don't guess
     const ra = root(cands[0].A), rb = root(B);
     if (ra === rb) continue;
@@ -574,15 +592,17 @@ function groupPeople() {
   const clusters = [...chains.values()].map((ts) => ({ tracks: ts }));
   // 2. people who left and came back: compare fingerprints, strictly (similar-looking people are common)
   const D = new Map();
+  const solid = (tr) => (tr.relN || 0) >= 3;   // needs several clear, big enough looks to judge who it is
+
   const key = (a, b) => a.id < b.id ? a.id + ':' + b.id : b.id + ':' + a.id;
-  for (let i = 0; i < tracks.length; i++) for (let j = i + 1; j < tracks.length; j++) D.set(key(tracks[i], tracks[j]), dist(tracks[i].mean, tracks[j].mean));
-  const link = (A, B) => { let s = 0, n = 0, mx = 0; for (const a of A.tracks) for (const b of B.tracks) { const d = D.get(key(a, b)); s += d; n++; if (d > mx) mx = d; } return mx > 0.48 ? Infinity : s / n; };
-  const THRESH = 0.37;  // strict: better to show one person twice than to mix up two people
+  for (let i = 0; i < tracks.length; i++) for (let j = i + 1; j < tracks.length; j++) D.set(key(tracks[i], tracks[j]), tracks[i].relN && tracks[j].relN ? dist(tracks[i].mean, tracks[j].mean) : 9);
+  const link = (A, B) => { let s = 0, n = 0, mx = 0; for (const a of A.tracks) for (const b of B.tracks) { const d = D.get(key(a, b)); s += d; n++; if (d > mx) mx = d; } return mx > 0.42 ? Infinity : s / n; };
+  const THRESH = 0.32;  // very strict: better to show one person twice than to mix up two people
   for (;;) {
     let best = null, bd = THRESH;
     for (let i = 0; i < clusters.length; i++) for (let j = i + 1; j < clusters.length; j++) {
       const d = link(clusters[i], clusters[j]);
-      if (d < bd && !overlaps(clusters[i], clusters[j])) { bd = d; best = [i, j]; }
+      if (d < bd && !overlaps(clusters[i], clusters[j]) && clusters[i].tracks.every(solid) && clusters[j].tracks.every(solid)) { bd = d; best = [i, j]; }
     }
     if (!best) break;
     clusters[best[0]].tracks.push(...clusters[best[1]].tracks);
@@ -601,6 +621,33 @@ function groupPeople() {
   S.people = people;
 }
 
+// After the scan: clean up the appearances before grouping them into people.
+function finishTracks() {
+  splitTracks();
+  // Two appearances on the same face at the same time (e.g. a half-turned face found twice): merge them.
+  const boxAtPts = (tr, t) => tr.pts.find((q) => Math.abs(q.t - t) < 0.01);
+  let merged = true;
+  while (merged) {
+    merged = false;
+    outer: for (let i = 0; i < S.tracks.length; i++) for (let j = i + 1; j < S.tracks.length; j++) {
+      const A = S.tracks[i], B = S.tracks[j];
+      let common = 0, same = 0;
+      for (const q of B.pts) { const p = boxAtPts(A, q.t); if (!p) continue; common++;
+        const cIn = (o, r) => { const cx = o.x + o.w / 2, cy = o.y + o.h / 2; return cx > r.x && cx < r.x + r.w && cy > r.y && cy < r.y + r.h; };
+        if (iou(p, q) > 0.2 || cIn(p, q) || cIn(q, p)) same++; }
+      if (common >= 1 && same / common >= 0.6) {
+        const byT = new Map(); for (const q of A.pts.concat(B.pts)) { const k = q.t.toFixed(2); if (!byT.has(k) || byT.get(k).s < q.s) byT.set(k, q); }
+        const pts = [...byT.values()].sort((a, b) => a.t - b.t);
+        const N = trackFromPts(pts, A.thumbScore >= B.thumbScore ? A : B);
+        if (!N.thumb) { N.thumb = A.thumbScore >= B.thumbScore ? A.thumb : B.thumb; N.thumbScore = Math.max(A.thumbScore, B.thumbScore); }
+        S.tracks.splice(j, 1); S.tracks.splice(i, 1, N); merged = true; break outer;
+      }
+    }
+  }
+  // flickers: one or two weak detections are usually not a face (a hand, the back of a head)
+  S.tracks = S.tracks.filter((tr) => !(tr.pts.length <= 2 && tr.maxS < 0.7));
+}
+
 // ---------- scanning ----------
 const scanView = $('scanView'), sctx = scanView.getContext('2d');
 $('scanCancel').addEventListener('click', () => { S.cancel = true; });
@@ -610,7 +657,7 @@ async function scan() {
   S.sampleDt = 0.2;
   const longSide = S.mode === 'thorough' ? 1280 : 1024;
   const sc = Math.min(1, longSide / Math.max(S.vw, S.vh));
-  dcan.width = Math.round(S.vw * sc); dcan.height = Math.round(S.vh * sc);
+  dcan.width = Math.round(S.vw * sc); dcan.height = Math.round(S.vh * sc); S.detW = dcan.width;
   const vs = Math.min(1, 720 / Math.max(S.vw, S.vh));
   scanView.width = Math.round(S.vw * vs); scanView.height = Math.round(S.vh * vs);
   const times = [];
@@ -638,8 +685,7 @@ async function scan() {
   }
   // drop one-off, low-confidence detections (likely not faces)
   $('scanText').textContent = 'Sorting faces into people…';
-  splitTracks();
-  S.tracks = S.tracks.filter((tr) => !(tr.pts.length === 1 && tr.maxS < 0.6));
+  finishTracks();
   await fillThumbs();
   groupPeople();
   enterEdit();
