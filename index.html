@@ -51,6 +51,8 @@
   .person .meta { font-size: 12px; color: var(--muted); }
   .person .tag { position: absolute; top: 10px; left: 10px; font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 999px; background: rgba(0,0,0,.6); color: #fff; }
   .person[aria-pressed="true"] { border-color: var(--sel); }
+  details.more { grid-column: 1 / -1; margin-top: 4px; }
+  details.more summary { cursor: pointer; color: var(--muted); padding: 6px 0; }
   .person[aria-pressed="true"] .tag { background: var(--sel); color: var(--accent-ink); }
   .person[aria-pressed="true"] img { filter: blur(5px); }
   .person .peek { display: inline-block; margin-top: 4px; min-height: 0; padding: 3px 10px; font-size: 12px; border-radius: 999px; }
@@ -62,6 +64,7 @@
   details summary { cursor: pointer; font-weight: 600; }
   [hidden] { display: none !important; }
   #v, #ev { position: fixed; left: -10px; top: -10px; width: 4px; height: 4px; opacity: 0.01; pointer-events: none; }
+  #preview.placing { cursor: crosshair; touch-action: none; outline: 3px dashed var(--accent); outline-offset: 2px; }
   .time { font-variant-numeric: tabular-nums; font-size: 14px; color: var(--muted); min-width: 92px; text-align: right; }
 </style>
 </head>
@@ -124,16 +127,35 @@
         <input type="range" id="scrub" class="grow" min="0" max="1" step="0.01" value="0" aria-label="Position">
         <span class="time" id="timeLbl">0:00 / 0:00</span>
       </div>
-      <p class="small muted" style="margin:8px 0 0">Tap a face in the preview to fix it: blur or unblur just that appearance, or tell the app it's a different person from that moment. The preview is silent; the saved video keeps its sound.</p>
+      <div class="row" style="margin-top:10px">
+        <button id="addBtn" class="small">＋ Blur by hand</button>
+        <span id="addHint" class="small muted grow"></span>
+        <button id="addCancel" class="small" hidden>Cancel</button>
+      </div>
+      <div id="boxMenu" class="note" hidden style="margin-top:10px">
+        <div class="small" style="margin-bottom:8px"><b>What should happen with this box?</b></div>
+        <div class="row">
+          <button id="bmPeople" class="small">Blur everyone in this box</button>
+          <button id="bmArea" class="small">Blur this whole area</button>
+          <button id="bmFollow" class="small">Follow one face here</button>
+          <button id="bmCancel" class="small">Cancel</button>
+        </div>
+        <p class="small muted" style="margin:8px 0 0"><b>Everyone in this box</b>: blurs every person the app found inside it, for the whole video (handy for a back row). <b>Whole area</b>: blurs everything inside the box, moving along with the camera, also faces the app didn't find. <b>Follow one face</b>: for a single face the app missed.</p>
+      </div>
+      <p class="small muted" style="margin:8px 0 0">Tap a face in the preview to fix it: blur or unblur just that appearance, or tell the app it's a different person from that moment. Want a whole row, or a face the app missed? Use <b>Blur by hand</b> and tap a face or drag a box. The preview is silent; the saved video keeps its sound.</p>
       <label class="row small" style="margin-top:6px"><input type="checkbox" id="outlines" checked> Show face outlines</label>
       <div id="faceMenu" class="note" hidden style="margin-top:10px">
         <div id="fmTitle" class="small" style="margin-bottom:8px"></div>
         <div class="row">
           <button id="fmToggle" class="small"></button>
           <button id="fmSplit" class="small">Different person from here</button>
+          <button id="fmEnd" class="small" hidden>Stop the blur here</button>
+          <button id="fmStart" class="small" hidden>Start the blur here</button>
+          <button id="fmRemove" class="small" hidden>Remove this blur</button>
           <button id="fmClose" class="small">Close</button>
         </div>
-        <p class="small muted" style="margin:8px 0 0">Did the blur jump to someone else, or did this face get mixed up with another person? Pause where it goes wrong, tap the face and choose <b>Different person from here</b>.</p>
+        <p id="fmHelp" class="small muted" style="margin:8px 0 0">Did the blur jump to someone else, or did this face get mixed up with another person? Pause where it goes wrong, tap the face and choose <b>Different person from here</b>.</p>
+        <p id="fmHelpManual" class="small muted" style="margin:8px 0 0" hidden>This is a blur you added. If it slides off the face, pause there and choose <b>Stop the blur here</b>, then add a new blur on the face from that moment.</p>
       </div>
     </div>
 
@@ -345,23 +367,16 @@ function iou(a, b) {
 }
 function dist(a, b) { let s = 0; for (let i = 0; i < a.length; i++) { const d = a[i] - b[i]; s += d * d; } return Math.sqrt(s); }
 
-async function detectOn(canvas, ox, oy, sx, sy, W, H) {
-  const opts = new faceapi.SsdMobilenetv1Options({ minConfidence: 0.3, maxResults: 100 });
-  const res = await faceapi.detectAllFaces(canvas, opts).withFaceLandmarks(true).withFaceDescriptors();
-  return res.map((r) => {
-    const b = r.detection.box, P = r.landmarks.positions;
-    // how far the face is turned: nose position between the eyes (0 = looking at the camera)
-    const avg = (i0, i1) => { let x = 0; for (let i = i0; i <= i1; i++) x += P[i].x; return x / (i1 - i0 + 1); };
-    const le = avg(36, 41), re = avg(42, 47);
-    const yaw = (P[30].x - (le + re) / 2) / (Math.abs(re - le) || 1);
-    return { x: (ox + b.x * sx) / W, y: (oy + b.y * sy) / H, w: (b.width * sx) / W, h: (b.height * sy) / H,
-             s: r.detection.score, d: r.descriptor, yaw };
-  }).filter((d) => d.w > 0.004 && d.h > 0.004);
+async function detectOn(canvas, ox, oy, sx, W, H) {
+  const opts = new faceapi.SsdMobilenetv1Options({ minConfidence: 0.3, maxResults: 200 });
+  const res = await faceapi.detectAllFaces(canvas, opts);
+  return res.map((r) => ({ x: (ox + r.box.x * sx) / W, y: (oy + r.box.y * sx) / H, w: (r.box.width * sx) / W, h: (r.box.height * sx) / H, s: r.score }))
+    .filter((d) => d.w > 0.004 && d.h > 0.004);
 }
 
 async function detectFrame() {
   const W = dcan.width, H = dcan.height;
-  let dets = await detectOn(dcan, 0, 0, 1, 1, W, H);
+  let dets = await detectOn(dcan, 0, 0, 1, W, H);
   if (S.mode === 'thorough') {
     // overlapping 2x2 tiles, each enlarged, to catch small faces
     const tw = Math.round(W * 0.6), th = Math.round(H * 0.6);
@@ -370,17 +385,30 @@ async function detectFrame() {
     for (const fx of [0, 0.4]) for (const fy of [0, 0.4]) {
       const ox = Math.round(W * fx), oy = Math.round(H * fy);
       tctx2.drawImage(dcan, ox, oy, tw, th, 0, 0, tcan.width, tcan.height);
-      const more = await detectOn(tcan, ox, oy, 1 / scale, 1 / scale, W, H);
-      dets = dets.concat(more);
+      dets = dets.concat(await detectOn(tcan, ox, oy, 1 / scale, W, H));
     }
-    // non-maximum suppression
-    dets.sort((a, b) => b.s - a.s);
-    const keep = [];
-    const cIn = (o, q) => { const cx = o.x + o.w / 2, cy = o.y + o.h / 2; return cx > q.x && cx < q.x + q.w && cy > q.y && cy < q.y + q.h; };
-    for (const d of dets) if (!keep.some((k) => iou(k, d) > 0.3 || containsMost(k, d) || cIn(d, k) || cIn(k, d))) keep.push(d);
-    dets = keep;
   }
-  return dets;
+  // the same face found twice (whole frame and a piece of it): keep the most confident one
+  dets.sort((a, b) => b.s - a.s);
+  const keep = [];
+  const cIn = (o, q) => { const cx = o.x + o.w / 2, cy = o.y + o.h / 2; return cx > q.x && cx < q.x + q.w && cy > q.y && cy < q.y + q.h; };
+  for (const d of dets) if (!keep.some((k) => iou(k, d) > 0.3 || containsMost(k, d) || cIn(d, k) || cIn(k, d))) keep.push(d);
+  // Face fingerprints are slow and only useful for faces at least 40 pixels wide: skip the small ones.
+  // (In a crowd this makes scanning many times faster.)
+  const big = keep.filter((d) => d.w * W >= 40), out = keep.filter((d) => d.w * W < 40).map((d) => ({ ...d, d: null, yaw: 0 }));
+  if (big.length) {
+    const fd = big.map((d) => ({ detection: new faceapi.FaceDetection(d.s, new faceapi.Rect(d.x, d.y, d.w, d.h), { width: W, height: H }) }));
+    const res = await new faceapi.DetectAllFaceLandmarksTask(Promise.resolve(fd), dcan, true).withFaceDescriptors();
+    for (const r of res) {
+      const b = r.detection.box, P = r.landmarks.positions;
+      // how far the face is turned: nose position between the eyes (0 = looking at the camera)
+      const avg = (i0, i1) => { let x = 0; for (let i = i0; i <= i1; i++) x += P[i].x; return x / (i1 - i0 + 1); };
+      const le = avg(36, 41), re = avg(42, 47);
+      out.push({ x: b.x / W, y: b.y / H, w: b.width / W, h: b.height / H, s: r.detection.score, d: r.descriptor,
+                 yaw: (P[30].x - (le + re) / 2) / (Math.abs(re - le) || 1) });
+    }
+  }
+  return out;
 }
 function containsMost(a, b) {
   const x1 = Math.max(a.x, b.x), y1 = Math.max(a.y, b.y);
@@ -413,7 +441,8 @@ function makeThumb(d) {
 
 // A face "fingerprint" is only meaningful for a face that is big enough, clear and roughly frontal.
 // Tiny, blurred or turned faces (and things that aren't faces) all get similar, meaningless fingerprints.
-const reliable = (d) => d.w * (S.detW || 1280) >= 40 && d.s >= 0.6 && Math.abs(d.yaw || 0) < 0.35;
+const reliable = (d) => !!d.d && d.w * (S.detW || 1280) >= 40 && d.s >= 0.6 && Math.abs(d.yaw || 0) < 0.35
+  && d.x > 0.003 && d.y > 0.003 && d.x + d.w < 0.997 && d.y + d.h < 0.997;   // and not cut off by the edge of the picture
 const median = (arr) => { const a = arr.slice().sort((x, y) => x - y); return a.length ? a[a.length >> 1] : 0; };
 // Match this scan's faces to the faces we are following. Position decides first (in a crowd, people
 // stay in their place); the face "fingerprint" only has to roughly agree, and decides when two are close.
@@ -428,6 +457,15 @@ function assign(dets, t, cut) {
     if (best) { sx.push((best.x + best.w / 2) - (pr.x + pr.w / 2)); sy.push((best.y + best.h / 2) - (pr.y + pr.h / 2)); }
   }
   const mx = sx.length >= 3 ? median(sx) : 0, my = sy.length >= 3 ? median(sy) : 0;
+  // camera movement since the previous scan: how far the faces that were just seen moved, on average
+  const cx = [], cy = [];
+  for (const tr of active) {
+    const q = tr.pts[tr.pts.length - 1]; if (t - q.t > S.sampleDt * 1.5) continue;
+    let best = null, bo = 0.3; for (const d of dets) { const o = iou(q, d); if (o > bo) { bo = o; best = d; } }
+    if (best) { cx.push((best.x + best.w / 2) - (q.x + q.w / 2)); cy.push((best.y + best.h / 2) - (q.y + q.h / 2)); }
+  }
+  const cam = S.camPath || (S.camPath = []), last = cam[cam.length - 1] || { x: 0, y: 0 };
+  cam.push({ t, x: last.x + (cut || cx.length < 3 ? 0 : median(cx)), y: last.y + (cut || cy.length < 3 ? 0 : median(cy)) });
   const shifted = preds.map((p) => ({ x: p.x + mx, y: p.y + my, w: p.w, h: p.h }));
   const recents = active.map((tr) => recentDesc(tr.pts));
   const pairs = [];
@@ -567,21 +605,29 @@ function groupPeople() {
   // 1. stitch: an appearance that starts right where (and soon after) exactly one other one ended
   const parent = new Map(tracks.map((tr) => [tr, tr]));
   const root = (x) => { while (parent.get(x) !== x) x = parent.get(x); return x; };
-  const ctr = (q) => [q.x + q.w / 2, q.y + q.h / 2];
+  // position in the room rather than on screen (camera movement taken out)
+  const camAt = (t) => { const c = S.camPath || []; if (!c.length) return { x: 0, y: 0 }; let i = 0; while (i < c.length - 1 && c[i + 1].t <= t) i++; return c[i]; };
+  const ctr = (q) => { const c = camAt(q.t); return [q.x + q.w / 2 - c.x, q.y + q.h / 2 - c.y]; };
+  // is somebody else's face near this spot at this moment?
+  const othersNear = (q, not) => tracks.some((tr) => !not.includes(tr) && tr.pts[0].t <= q.t + 0.01 && tr.pts[tr.pts.length - 1].t >= q.t - 0.01 && (() => { const b = boxAt(tr, q.t); return b && Math.hypot((b.x + b.w / 2) - (q.x + q.w / 2), (b.y + b.h / 2) - (q.y + q.h / 2)) < 1.5 * Math.max(b.w, q.w); })());
   const used = new Set();
   const starts = tracks.slice().sort((a, b) => a.pts[0].t - b.pts[0].t);
   for (const B of starts) {
     const s0 = B.pts[0];
     const cands = tracks.filter((A) => A !== B && !used.has(A)).map((A) => {
       const e = A.pts[A.pts.length - 1], gap = s0.t - e.t;
-      if (gap <= 0 || gap > 2.5) return null;
+      if (gap <= 0 || gap > 6) return null;   // someone who turned away or was hidden for up to 6 seconds
       const [ax, ay] = ctr(e), [bx, by] = ctr(s0);
-      return { A, d: Math.hypot(ax - bx, ay - by) / Math.max(e.w, s0.w), dd: A.relN && B.relN ? dist(A.mean, B.mean) : null };
-    }).filter((c) => c && c.d < 1.2).sort((a, b) => a.d - b.d);
+      const size = Math.max(e.w, s0.w) / Math.min(e.w, s0.w);
+      return { A, gap, size, d: Math.hypot(ax - bx, ay - by) / Math.max(e.w, s0.w), dd: A.relN && B.relN ? dist(A.mean, B.mean) : null };
+    }).filter((c) => c && c.d < 1.6).sort((a, b) => a.d - b.d);
     if (!cands.length) continue;
-    const c0 = cands[0], gap0 = s0.t - c0.A.pts[c0.A.pts.length - 1].t;
-    // can't compare looks: only very close in place and time; with looks: a bit more room
-    if (c0.dd === null ? (c0.d > 0.6 || gap0 > 1.6) : (c0.d > 0.9 || c0.dd > 0.6)) continue;
+    const c0 = cands[0];
+    let ok;
+    if (c0.dd !== null) ok = c0.d <= Math.min(1.5, 0.9 + 0.1 * c0.gap) && c0.dd <= (c0.gap > 2.5 ? 0.5 : 0.6);   // looks can be compared
+    else if (c0.gap <= 1.6) ok = c0.d <= 0.6;                                                          // short gap: same spot
+    else ok = c0.d <= 0.8 && c0.size < 1.4 && !othersNear(s0, [B, c0.A]) && !othersNear(c0.A.pts[c0.A.pts.length - 1], [B, c0.A]);  // longer: same spot, same size, nobody else there
+    if (!ok) continue;
     if (cands.length > 1 && cands[1].d < cands[0].d * 1.6) continue;   // two possible: don't guess
     const ra = root(cands[0].A), rb = root(B);
     if (ra === rb) continue;
@@ -592,7 +638,14 @@ function groupPeople() {
   const clusters = [...chains.values()].map((ts) => ({ tracks: ts }));
   // 2. people who left and came back: compare fingerprints, strictly (similar-looking people are common)
   const D = new Map();
-  const solid = (tr) => (tr.relN || 0) >= 3;   // needs several clear, big enough looks to judge who it is
+  const solid = (tr) => (tr.relN || 0) >= 3;
+  // a face can't suddenly become much bigger or smaller (front row vs back row) within a few seconds
+  const medW = (tr) => { const a = tr.pts.map((q) => q.w).sort((x, y) => x - y); return a[a.length >> 1]; };
+  const sizesFit = (A, B) => A.tracks.every((a) => B.tracks.every((b) => {
+    const r = Math.max(medW(a), medW(b)) / Math.min(medW(a), medW(b));
+    const gap = Math.max(a.pts[0].t, b.pts[0].t) - Math.min(a.pts[a.pts.length - 1].t, b.pts[b.pts.length - 1].t);
+    return r <= (gap < 5 ? 1.8 : 3);
+  }));   // needs several clear, big enough looks to judge who it is
 
   const key = (a, b) => a.id < b.id ? a.id + ':' + b.id : b.id + ':' + a.id;
   for (let i = 0; i < tracks.length; i++) for (let j = i + 1; j < tracks.length; j++) D.set(key(tracks[i], tracks[j]), tracks[i].relN && tracks[j].relN ? dist(tracks[i].mean, tracks[j].mean) : 9);
@@ -602,7 +655,7 @@ function groupPeople() {
     let best = null, bd = THRESH;
     for (let i = 0; i < clusters.length; i++) for (let j = i + 1; j < clusters.length; j++) {
       const d = link(clusters[i], clusters[j]);
-      if (d < bd && !overlaps(clusters[i], clusters[j]) && clusters[i].tracks.every(solid) && clusters[j].tracks.every(solid)) { bd = d; best = [i, j]; }
+      if (d < bd && !overlaps(clusters[i], clusters[j]) && clusters[i].tracks.every(solid) && clusters[j].tracks.every(solid) && sizesFit(clusters[i], clusters[j])) { bd = d; best = [i, j]; }
     }
     if (!best) break;
     clusters[best[0]].tracks.push(...clusters[best[1]].tracks);
@@ -653,7 +706,7 @@ const scanView = $('scanView'), sctx = scanView.getContext('2d');
 $('scanCancel').addEventListener('click', () => { S.cancel = true; });
 
 async function scan() {
-  S.cancel = false; S.tracks = []; S.people = []; nextTrackId = 1; prevSig = null;
+  S.cancel = false; S.tracks = []; S.people = []; S.camPath = []; nextTrackId = 1; prevSig = null;
   S.sampleDt = 0.2;
   const longSide = S.mode === 'thorough' ? 1280 : 1024;
   const sc = Math.min(1, longSide / Math.max(S.vw, S.vh));
@@ -726,13 +779,15 @@ function boxAt(tr, t) {
 }
 function isBlurred(tr) { return tr.override !== null ? tr.override : tr.person.selected; }
 
-function region(b, W, H) {
+function region(b, W, H, area) {
+  if (area) return { x: b.x * W, y: b.y * H, w: b.w * W, h: b.h * H, cx: (b.x + b.w / 2) * W, cy: (b.y + b.h / 2) * H, rect: true };
   const grow = 1.15 + S.size * 0.9;
   const w = b.w * W * grow, h = b.h * H * grow * 1.12;
   const cx = (b.x + b.w / 2) * W, cy = (b.y + b.h / 2) * H - b.h * H * 0.06;
   return { x: cx - w / 2, y: cy - h / 2, w, h, cx, cy };
 }
 
+function shape(ctx, r) { if (r.rect) ctx.rect(r.x, r.y, r.w, r.h); else ctx.ellipse(r.cx, r.cy, r.w / 2, r.h / 2, 0, 0, Math.PI * 2); }
 function applyEffect(ctx, r) {
   const W = ctx.canvas.width, H = ctx.canvas.height;
   const x = clamp(Math.floor(r.x), 0, W - 1), y = clamp(Math.floor(r.y), 0, H - 1);
@@ -740,7 +795,7 @@ function applyEffect(ctx, r) {
   if (w < 2 || h < 2) return;
   if (S.style === 'solid') {
     ctx.save(); ctx.fillStyle = '#1b1b1b';
-    ctx.beginPath(); ctx.ellipse(r.cx, r.cy, r.w / 2, r.h / 2, 0, 0, Math.PI * 2); ctx.fill(); ctx.restore();
+    ctx.beginPath(); shape(ctx, r); ctx.fill(); ctx.restore();
     return;
   }
   if (S.style === 'pixel') {
@@ -765,7 +820,7 @@ function applyEffect(ctx, r) {
   smctx.imageSmoothingEnabled = true; smctx.imageSmoothingQuality = 'high';
   smctx.drawImage(mid, 0, 0, mw, mh, 0, 0, nw, nh);
   ctx.save();
-  ctx.beginPath(); ctx.ellipse(r.cx, r.cy, r.w / 2, r.h / 2, 0, 0, Math.PI * 2); ctx.clip();
+  ctx.beginPath(); shape(ctx, r); ctx.clip();
   ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
   // draw slightly beyond the region so the smooth edge reaches the ellipse border
   const px = w / nw, py = h / nh;
@@ -791,7 +846,7 @@ function renderFrame(ctx, video, t, outlines) {
   const items = frameItems(t);
   const shown = [];
   for (const it of items) {
-    const r = region(it.b, W, H);
+    const r = region(it.b, W, H, it.tr.area);
     if (it.bl) applyEffect(ctx, r);
     shown.push({ tr: it.tr, r, bl: it.bl });
   }
@@ -801,7 +856,8 @@ function renderFrame(ctx, video, t, outlines) {
     for (const s of shown) {
       ctx.setLineDash(s.bl ? [] : [lw * 3, lw * 2]);
       ctx.strokeStyle = s.bl ? '#6d8dff' : 'rgba(255,255,255,0.9)';
-      ctx.beginPath(); ctx.ellipse(s.r.cx, s.r.cy, s.r.w / 2, s.r.h / 2, 0, 0, Math.PI * 2); ctx.stroke();
+      ctx.beginPath(); shape(ctx, s.r); ctx.stroke();
+      if (shown.length > 25 && s.r.w < W * 0.04 && !s.bl) continue;   // crowds: no labels on small faces, to keep the picture readable
       const lbl = s.tr.person.short + (s.tr.override !== null ? '*' : '');
       const tw = ctx.measureText(lbl).width + 10, th = parseInt(ctx.font.match(/(\d+)px/)[1]) + 6;
       const lx = s.r.cx - tw / 2, ly = Math.max(0, s.r.y - th - 2);
@@ -823,6 +879,7 @@ function enterEdit() {
   $('scrub').max = S.duration.toFixed(2);
   renderPeople();
   menuTrack = null; $('faceMenu').hidden = true;
+  manualCount = 0; if (follow) follow.cancel = true; setPlacing(false);
   show('stepEdit');
   // jump to the first face, if any
   const first = S.people.length ? Math.min(...S.people.map((p) => p.first)) : 0;
@@ -835,18 +892,27 @@ function renderPeople() {
   $('peopleHint').textContent = S.people.length
     ? 'Tap a person to blur them. If someone shows up twice, tap both.'
     : 'No faces were found. Try the Thorough scan, or a video where faces are clearly visible.';
-  for (const p of S.people) {
+  const brief = S.people.filter((p) => p.time < 1.5 && !p.selected && !p.manual);
+  const main = S.people.filter((p) => !brief.includes(p));
+  let more = null;
+  if (brief.length) {
+    more = document.createElement('details'); more.className = 'more'; more.open = !!S.showBrief;
+    more.innerHTML = `<summary class="small">${brief.length} more ${brief.length === 1 ? 'face' : 'faces'} seen only briefly (under 1.5 s)</summary><div class="people"></div>`;
+    more.addEventListener('toggle', () => { S.showBrief = more.open; });
+  }
+  for (const p of main.concat(brief)) {
     const b = document.createElement('button');
     b.className = 'person'; b.setAttribute('aria-pressed', String(p.selected));
     const changed = p.tracks.filter((t) => t.override !== null).length;
     b.innerHTML = `<img alt="" src="${p.thumb}"><span class="tag">${p.selected ? 'Blurred' : 'Visible'}</span>
-      <div class="name">${p.label}</div><div class="meta">${Math.max(1, Math.round(p.time))} s on screen${changed ? ` · ${changed} changed` : ''}</div>`;
+      <div class="name">${p.label}</div><div class="meta">${p.manual ? 'added by you · ' : ''}${Math.max(1, Math.round(p.time))} s on screen${changed ? ` · ${changed} changed` : ''}</div>`;
     const peek = document.createElement('span'); peek.className = 'btn peek'; peek.textContent = 'Show'; peek.setAttribute('role', 'button');
     peek.addEventListener('click', (e) => { e.stopPropagation(); pausePreview(); seekPreview(p.first + 0.05); pv.scrollIntoView({ behavior: 'smooth', block: 'center' }); });
     b.appendChild(peek);
     b.addEventListener('click', () => { p.selected = !p.selected; p.tracks.forEach((t) => t.override = null); renderPeople(); drawPreview(); updateExportHint(); });
-    box.appendChild(b);
+    (brief.includes(p) ? more.querySelector('.people') : box).appendChild(b);
   }
+  if (more) box.appendChild(more);
 }
 
 function exportPlan() {
@@ -915,6 +981,7 @@ $('scrub').addEventListener('input', async (e) => {
 $('outlines').addEventListener('change', drawPreview);
 
 pv.addEventListener('click', (e) => {
+  if (placing || Date.now() - placedAt < 400) return;
   const rect = pv.getBoundingClientRect();
   // canvas is shown with object-fit: contain
   const ar = pv.width / pv.height, rr = rect.width / rect.height;
@@ -934,12 +1001,218 @@ pv.addEventListener('click', (e) => {
 });
 
 let menuTrack = null;
+
+// ---------- add a blur yourself ----------
+// You pause on a face the app missed and tap it (or drag a box around it). The app then follows that
+// spot through the video by comparing small grey-scale pictures, frame after frame, forwards and backwards.
+let placing = false, placedAt = 0, follow = null, drawStart = null, manualCount = 0;
+function canvasPoint(e) {
+  const rect = pv.getBoundingClientRect();
+  const ar = pv.width / pv.height, rr = rect.width / rect.height;
+  let dw = rect.width, dh = rect.height, ox = 0, oy = 0;
+  if (rr > ar) { dw = rect.height * ar; ox = (rect.width - dw) / 2; } else { dh = rect.width / ar; oy = (rect.height - dh) / 2; }
+  return { x: clamp((e.clientX - rect.left - ox) / dw, 0, 1), y: clamp((e.clientY - rect.top - oy) / dh, 0, 1) };
+}
+function setPlacing(on) {
+  placing = on;
+  pv.classList.toggle('placing', on);
+  $('addBtn').hidden = on || !!follow; $('addCancel').hidden = !on && !follow;
+  $('addHint').textContent = on ? 'Tap a face, or drag a box (for example around a whole row).' : '';
+}
+$('addBtn').addEventListener('click', () => { pausePreview(); drawPreview(); menuTrack = null; $('faceMenu').hidden = true; setPlacing(true); });
+$('addCancel').addEventListener('click', () => { if (follow) follow.cancel = true; setPlacing(false); drawPreview(); });
+pv.addEventListener('pointerdown', (e) => {
+  if (!placing) return;
+  e.preventDefault(); pv.setPointerCapture(e.pointerId);
+  drawStart = canvasPoint(e);
+});
+pv.addEventListener('pointermove', (e) => {
+  if (!placing || !drawStart) return;
+  const q = canvasPoint(e);
+  drawPreview();
+  pctx.save(); pctx.setLineDash([6, 4]); pctx.lineWidth = Math.max(2, pv.width / 400); pctx.strokeStyle = '#6d8dff';
+  pctx.strokeRect(Math.min(drawStart.x, q.x) * pv.width, Math.min(drawStart.y, q.y) * pv.height, Math.abs(q.x - drawStart.x) * pv.width, Math.abs(q.y - drawStart.y) * pv.height);
+  pctx.restore();
+});
+pv.addEventListener('pointerup', (e) => {
+  if (!placing || !drawStart) return;
+  const a = drawStart, b = canvasPoint(e); drawStart = null; placedAt = Date.now();
+  let box;
+  const dw = Math.abs(b.x - a.x), dh = Math.abs(b.y - a.y) * S.vh / S.vw;
+  if (dw < 0.02 && dh < 0.02) {
+    // a tap: a face-sized box around that point (about the size of the other faces found, or 8% of the width)
+    const sizes = S.tracks.map((t) => t.pts[0].w).sort((x, y) => x - y);
+    const w = sizes.length ? sizes[sizes.length >> 1] : 0.08, h = w * S.vw / S.vh * 1.25;
+    box = { x: a.x - w / 2, y: a.y - h / 2, w, h };
+  } else {
+    // a drawn box: ask what to do with it
+    pendingBox = { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: dw, h: Math.abs(b.y - a.y), t: v.currentTime };
+    setPlacing(false);
+    $('boxMenu').hidden = false;
+    drawPreview(); drawPendingBox();
+    return;
+  }
+  box.w = Math.max(box.w, 0.01); box.h = Math.max(box.h, 0.01);
+  setPlacing(false);
+  addManualBlur(box, v.currentTime);
+});
+
+let pendingBox = null;
+function drawPendingBox() {
+  if (!pendingBox) return;
+  pctx.save(); pctx.setLineDash([6, 4]); pctx.lineWidth = Math.max(2, pv.width / 400); pctx.strokeStyle = '#6d8dff';
+  pctx.strokeRect(pendingBox.x * pv.width, pendingBox.y * pv.height, pendingBox.w * pv.width, pendingBox.h * pv.height);
+  pctx.restore();
+}
+function closeBoxMenu() { pendingBox = null; $('boxMenu').hidden = true; drawPreview(); }
+$('bmCancel').addEventListener('click', closeBoxMenu);
+$('bmPeople').addEventListener('click', () => {
+  const bx = pendingBox; if (!bx) return;
+  let n = 0;
+  for (const it of frameItems(bx.t)) {
+    const c = { x: it.b.x + it.b.w / 2, y: it.b.y + it.b.h / 2 };
+    if (c.x < bx.x || c.x > bx.x + bx.w || c.y < bx.y || c.y > bx.y + bx.h || it.tr.area) continue;
+    if (!it.tr.person.selected) { it.tr.person.selected = true; it.tr.person.tracks.forEach((t) => t.override = null); n++; }
+  }
+  closeBoxMenu(); renderPeople(); updateExportHint(); drawPreview();
+  $('addHint').textContent = n ? `${n} ${n === 1 ? 'person' : 'people'} added to the blur.` : 'No faces were found in that box. Try “Blur this whole area”.';
+});
+$('bmFollow').addEventListener('click', () => {
+  const bx = pendingBox; if (!bx) return;
+  const box = { x: bx.x + bx.w * 0.1, y: bx.y + bx.h * 0.1, w: Math.max(0.01, bx.w * 0.8), h: Math.max(0.01, bx.h * 0.8) };
+  closeBoxMenu(); addManualBlur(box, bx.t);
+});
+$('bmArea').addEventListener('click', () => {
+  const bx = pendingBox; if (!bx) return;
+  closeBoxMenu();
+  // the area moves along with the camera (measured from how the faces moved during the scan)
+  const cam = S.camPath && S.camPath.length ? S.camPath : [{ t: 0, x: 0, y: 0 }];
+  const camAt = (t) => { let i = 0; while (i < cam.length - 1 && cam[i + 1].t <= t) i++; return cam[i]; };
+  const c0 = camAt(bx.t), pts = [];
+  for (let t = 0; t < S.duration; t += 0.1) { const c = camAt(t); pts.push({ t: +t.toFixed(2), x: bx.x + c.x - c0.x, y: bx.y + c.y - c0.y, w: bx.w, h: bx.h, s: 1, d: null, rel: false }); }
+  const tr = { id: nextTrackId++, pts, sum: new Float32Array(128), n: 0, mean: new Float32Array(128), relN: 0, lastT: pts[pts.length - 1].t,
+               thumb: null, thumbScore: 1, thumbT: bx.t, override: null, person: null, maxS: 1, manual: true, area: true };
+  // thumbnail of the area
+  const c = document.createElement('canvas'); c.width = c.height = 120; const x = c.getContext('2d');
+  const sw = bx.w * pv.width, sh = bx.h * pv.height, sz = Math.max(sw, sh);
+  x.fillStyle = '#888'; x.fillRect(0, 0, 120, 120);
+  x.drawImage(v, (bx.x * pv.width + sw / 2 - sz / 2) * S.vw / pv.width, (bx.y * pv.height + sh / 2 - sz / 2) * S.vh / pv.height, sz * S.vw / pv.width, sz * S.vh / pv.height, 0, 0, 120, 120);
+  tr.thumb = c.toDataURL('image/jpeg', 0.8);
+  const p = makePerson([tr]);
+  manualCount++;
+  p.manual = true; p.selected = true; p.label = 'Blurred area ' + manualCount; p.short = 'B' + manualCount;
+  S.tracks.push(tr); S.people.push(p);
+  renderPeople(); updateExportHint(); drawPreview();
+  menuTrack = tr;
+  showFaceMenu('This area is blurred for the whole video. Use <b>Stop the blur here</b> / <b>Start the blur here</b> to shorten it.');
+});
+
+const gcan = document.createElement('canvas'), gctx = gcan.getContext('2d', { willReadFrequently: true });
+async function grayAt(t) {
+  await seekTo(v, t);
+  gctx.drawImage(v, 0, 0, gcan.width, gcan.height);
+  const d = gctx.getImageData(0, 0, gcan.width, gcan.height).data, g = new Float32Array(gcan.width * gcan.height);
+  for (let i = 0; i < g.length; i++) g[i] = 0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2];
+  return g;
+}
+function patch(g, W, x0, y0, tw, th) {
+  const out = new Float32Array(tw * th);
+  for (let y = 0; y < th; y++) for (let x = 0; x < tw; x++) out[y * tw + x] = g[(y0 + y) * W + x0 + x];
+  return out;
+}
+// best match of the template near (cx, cy): normalized cross-correlation, coarse then fine
+function matchNear(g, W, H, tpl, tw, th, cx, cy, rad) {
+  let tm = 0; for (const v2 of tpl) tm += v2; tm /= tpl.length;
+  let ts = 0; for (const v2 of tpl) ts += (v2 - tm) ** 2; ts = Math.sqrt(ts) || 1;
+  const score = (x0, y0) => {
+    if (x0 < 0 || y0 < 0 || x0 + tw > W || y0 + th > H) return -2;
+    let m = 0; for (let y = 0; y < th; y++) { const r = (y0 + y) * W + x0; for (let x = 0; x < tw; x++) m += g[r + x]; }
+    m /= tw * th;
+    let c = 0, ss = 0;
+    for (let y = 0; y < th; y++) { const r = (y0 + y) * W + x0; for (let x = 0; x < tw; x++) { const a = g[r + x] - m; c += a * (tpl[y * tw + x] - tm); ss += a * a; } }
+    return c / ((Math.sqrt(ss) || 1) * ts);
+  };
+  let best = { x: cx, y: cy, s: -2 };
+  for (let y = cy - rad; y <= cy + rad; y += 2) for (let x = cx - rad; x <= cx + rad; x += 2) { const sc = score(x, y); if (sc > best.s) best = { x, y, s: sc }; }
+  const c0 = best;
+  for (let y = c0.y - 2; y <= c0.y + 2; y++) for (let x = c0.x - 2; x <= c0.x + 2; x++) { const sc = score(x, y); if (sc > best.s) best = { x, y, s: sc }; }
+  return best;
+}
+
+async function addManualBlur(box, t0) {
+  const tr = { id: nextTrackId++, pts: [], sum: new Float32Array(128), n: 0, mean: new Float32Array(128), relN: 0,
+               lastT: t0, thumb: null, thumbScore: 1, thumbT: t0, override: null, person: null, maxS: 1, manual: true };
+  const pt = (t, x, y) => ({ t: +t.toFixed(3), x, y, w: box.w, h: box.h, s: 1, d: new Float32Array(128), rel: false });
+  // picture size so the face is about 32 pixels wide: small enough to be quick, big enough to recognise
+  const GW = Math.round(clamp(32 / box.w, 160, 960)), GH = Math.round(GW * S.vh / S.vw);
+  gcan.width = GW; gcan.height = GH;
+  const tw = Math.max(8, Math.round(box.w * GW)), th = Math.max(8, Math.round(box.h * GH));
+  const startG = await grayAt(t0);
+  const sx = clamp(Math.round(box.x * GW), 0, GW - tw), sy = clamp(Math.round(box.y * GH), 0, GH - th);
+  const tpl0 = patch(startG, GW, sx, sy, tw, th);
+  tr.pts.push(pt(t0, sx / GW, sy / GH));
+  // thumbnail of the chosen spot
+  dctx.drawImage(v, 0, 0, dcan.width, dcan.height);
+  tr.thumb = makeThumb({ x: sx / GW, y: sy / GH, w: box.w, h: box.h });
+  follow = { cancel: false }; setPlacing(false);
+  const step = 0.1, total = Math.max(0.1, S.duration);
+  let done = 0;
+  for (const dir of [1, -1]) {
+    let tpl = Float32Array.from(tpl0), x = sx, y = sy, bad = 0;
+    for (let t = t0 + dir * step; t >= 0 && t < S.duration - 0.02; t += dir * step) {
+      if (follow.cancel) break;
+      const g = await grayAt(t);
+      const m = matchNear(g, GW, GH, tpl, tw, th, x, y, Math.round(Math.max(tw, th) * 0.8));
+      if (m.s < 0.5) { if (++bad >= 3) break; continue; }   // lost it (face hidden or gone): stop following
+      bad = 0; x = m.x; y = m.y;
+      tr.pts.push(pt(t, x / GW, y / GH));
+      if (m.s > 0.75) { const np = patch(g, GW, x, y, tw, th); for (let i = 0; i < tpl.length; i++) tpl[i] = 0.85 * tpl[i] + 0.15 * np[i]; }
+      done += step;
+      $('addHint').textContent = `Following the face… ${fmt(t)}`;
+      if (tr.pts.length % 5 === 0) await sleep(0);
+    }
+  }
+  tr.pts.sort((a, b) => a.t - b.t);
+  tr.lastT = tr.pts[tr.pts.length - 1].t;
+  const p = makePerson([tr]);
+  manualCount++;
+  p.manual = true; p.selected = true; p.label = 'Added blur ' + manualCount; p.short = 'A' + manualCount;
+  S.tracks.push(tr); S.people.push(p);
+  const cancelled = follow.cancel;
+  follow = null; setPlacing(false);
+  await seekTo(v, t0);
+  renderPeople(); updateExportHint(); drawPreview();
+  menuTrack = tr;
+  showFaceMenu(`Blur added from ${fmt(tr.pts[0].t)} to ${fmt(tr.lastT)}${cancelled ? ' (stopped early)' : ''}. Play the preview to check it stays on the face.`);
+}
+
+function trimManual(keepBefore) {
+  const tr = menuTrack; if (!tr || !tr.manual) return;
+  const t = v.currentTime;
+  const kept = tr.pts.filter((q) => keepBefore ? q.t <= t + 0.001 : q.t >= t - 0.001);
+  if (!kept.length) { showFaceMenu('Nothing would be left of this blur. Use <b>Remove this blur</b> instead.'); return; }
+  tr.pts = kept; tr.lastT = kept[kept.length - 1].t;
+  tr.person.first = kept[0].t; tr.person.time = kept[kept.length - 1].t - kept[0].t + 0.1;
+  renderPeople(); drawPreview(); showFaceMenu();
+}
+$('fmEnd').addEventListener('click', () => trimManual(true));
+$('fmStart').addEventListener('click', () => trimManual(false));
+$('fmRemove').addEventListener('click', () => {
+  const tr = menuTrack; if (!tr || !tr.manual) return;
+  S.tracks.splice(S.tracks.indexOf(tr), 1);
+  S.people.splice(S.people.indexOf(tr.person), 1);
+  menuTrack = null; $('faceMenu').hidden = true;
+  renderPeople(); updateExportHint(); drawPreview();
+});
 function showFaceMenu(note) {
   const m = $('faceMenu');
   if (!menuTrack || !S.tracks.includes(menuTrack)) { m.hidden = true; return; }
   const tr = menuTrack, bl = isBlurred(tr);
   $('fmTitle').innerHTML = `<b>${tr.person.label}</b>, on screen ${fmt(tr.pts[0].t)}–${fmt(tr.pts[tr.pts.length - 1].t + S.sampleDt)} · ${bl ? 'blurred' : 'not blurred'}` + (note ? `<br>${note}` : '');
   $('fmToggle').textContent = bl ? 'Don\'t blur this appearance' : 'Blur this appearance';
+  const man = !!tr.manual;
+  $('fmSplit').hidden = man; $('fmHelp').hidden = man;
+  $('fmEnd').hidden = !man; $('fmStart').hidden = !man; $('fmRemove').hidden = !man; $('fmHelpManual').hidden = !man;
   m.hidden = false;
 }
 $('fmClose').addEventListener('click', () => { menuTrack = null; $('faceMenu').hidden = true; });
