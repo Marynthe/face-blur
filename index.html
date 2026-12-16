@@ -568,7 +568,9 @@ function splitTracks() {
     for (let i = 1; i < p.length; i++) {
       const m = p[i].rel ? recentDesc(cur, 8) : null, di = m ? dist(p[i].d, m) : 0;
       if (di > 0.55) {
-        const dn = i + 1 < p.length ? dist(p[i + 1].d, m) : di;
+        // look at the next clear look of this face (not every scan has a fingerprint)
+        let j = i + 1; while (j < p.length && !p[j].rel) j++;
+        const dn = j < p.length ? dist(p[j].d, m) : di;
         if (dn > 0.5) { segs.push(cur); cur = [p[i]]; continue; }   // identity changed: start a new appearance
         // one odd detection between two good ones: keep it only if it is where the face should be
         const a = p[i - 1], b = p[i + 1];
@@ -1327,7 +1329,7 @@ $('fmSplit').addEventListener('click', async () => {
     if (p[i].t > t + 0.01 || p[i].t < t - 1.5) continue;
     const a = p[i - 1], b = p[i];
     let jump = Math.hypot((b.x + b.w / 2) - (a.x + a.w / 2), (b.y + b.h / 2) - (a.y + a.h / 2)) / Math.max(a.w, b.w);
-    if (a.good && b.good) jump += 2 * Math.max(0, dist(a.d, b.d) - 0.3);
+    if (a.rel && b.rel) jump += 2 * Math.max(0, dist(a.d, b.d) - 0.3);
     if (jump > best) { best = jump; at = b.t; }
   }
   if (best < 0.5) at = t;
@@ -1341,7 +1343,7 @@ $('fmSplit').addEventListener('click', async () => {
   for (const pp of S.people) {
     if (pp === tr.person) continue;
     if (pp.tracks.some((x) => x !== B && tracksOverlap(x, B))) continue;
-    const ds = pp.tracks.map((x) => dist(x.mean, B.mean));
+    const ds = B.relN ? pp.tracks.filter((x) => x.relN).map((x) => dist(x.mean, B.mean)) : [];
     if (!ds.length) continue;
     const d = ds.reduce((a2, b2) => a2 + b2, 0) / ds.length;
     if (d < bd) { bd = d; target = pp; }
