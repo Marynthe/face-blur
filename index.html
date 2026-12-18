@@ -161,12 +161,13 @@
     </div>
 
     <div class="card">
-      <div class="row" style="margin-bottom:10px">
-        <h2 class="grow" style="margin:0">People found</h2>
-        <button id="selAll" class="small">Blur all</button>
-        <button id="selNone" class="small">Clear</button>
+      <h2 style="margin:0 0 10px">People found</h2>
+      <div class="seg" role="group" aria-label="Who to blur" style="margin-bottom:10px">
+        <button id="modeExcept" aria-pressed="false">Blur everyone, except…</button>
+        <button id="modePick" aria-pressed="true">Blur only…</button>
       </div>
-      <p id="peopleHint" class="small muted" style="margin:0 0 10px">Tap a person to blur them. If someone appears twice, tap both.</p>
+      <p id="peopleHint" class="small muted" style="margin:0 0 10px"></p>
+      <p id="peopleUndo" class="small" style="margin:0 0 10px" hidden></p>
       <div class="people" id="people"></div>
     </div>
 
@@ -840,11 +841,10 @@ function sceneCut() {
 function countPeopleRough() { return S.tracks.filter((tr) => tr.pts.length > 1 || tr.maxS >= 0.6).length; }
 
 // ---------- rendering effects ----------
-const small = document.createElement('canvas'); const smctx = small.getContext('2d');
-const mid = document.createElement('canvas'); const midctx = mid.getContext('2d');
 
 function boxAt(tr, t) {
-  const p = tr.pts, half = S.sampleDt * 0.75 + 0.1;
+  // in "blur everyone" mode, keep each blur a little longer before and after the face is seen (safer)
+  const p = tr.pts, half = S.sampleDt * 0.75 + (S.blurMode === 'except' ? 0.35 : 0.1);
   if (t < p[0].t - half || t > p[p.length - 1].t + half) return null;
   if (t <= p[0].t) return { x: p[0].x, y: p[0].y, w: p[0].w, h: p[0].h, real: true };
   if (t >= p[p.length - 1].t) { const q = p[p.length - 1]; return { x: q.x, y: q.y, w: q.w, h: q.h, real: true }; }
@@ -868,44 +868,53 @@ function region(b, W, H, area) {
   return { x: cx - w / 2, y: cy - h / 2, w, h, cx, cy };
 }
 
+// Small versions of the current frame (1/4, 1/8, ... of its size), made once per frame and shared by all faces.
+const levels = [];   // { k: scale, c: canvas, x: context }
+let levelStamp = -1, frameStamp = 0, levelSource = null;
+function levelFor(ctx, want) {
+  // build the chain of small versions for this frame (only when the first face needs one)
+  if (levelStamp !== frameStamp) {
+    const W = ctx.canvas.width, H = ctx.canvas.height;
+    // start from the video itself (not the drawn canvas): cheaper, and always the clean picture
+    let src = levelSource || ctx.canvas, k = 1;
+    const sw0 = src.videoWidth || src.width, sh0 = src.videoHeight || src.height;
+    for (let i = 0; i < 6; i++) {
+      k /= 2; if (i === 0) k /= 2;   // 1/4, 1/8, 1/16, 1/32, 1/64, 1/128
+      const w = Math.max(2, Math.round(W * k)), h = Math.max(2, Math.round(H * k));
+      if (!levels[i]) { const c = document.createElement('canvas'); levels[i] = { c, x: c.getContext('2d') }; }
+      const L = levels[i];
+      if (L.c.width !== w || L.c.height !== h) { L.c.width = w; L.c.height = h; }
+      L.k = w / W; L.x.imageSmoothingEnabled = true; L.x.imageSmoothingQuality = 'high';
+      if (i === 0) L.x.drawImage(src, 0, 0, sw0, sh0, 0, 0, w, h); else L.x.drawImage(src, 0, 0, src.width, src.height, 0, 0, w, h);
+      src = L.c;
+    }
+    levelStamp = frameStamp;
+  }
+  // the finest version that still gives no more than the wanted number of blocks across the face
+  let best = levels[levels.length - 1];
+  for (const L of levels) if (L.k <= want * 1.05 && L.k > best.k) best = L;
+  return best;
+}
 function shape(ctx, r) { if (r.rect) ctx.rect(r.x, r.y, r.w, r.h); else ctx.ellipse(r.cx, r.cy, r.w / 2, r.h / 2, 0, 0, Math.PI * 2); }
 function applyEffect(ctx, r) {
   const W = ctx.canvas.width, H = ctx.canvas.height;
-  const x = clamp(Math.floor(r.x), 0, W - 1), y = clamp(Math.floor(r.y), 0, H - 1);
-  const w = clamp(Math.ceil(r.w), 1, W - x), h = clamp(Math.ceil(r.h), 1, H - y);
-  if (w < 2 || h < 2) return;
+  if (r.w < 2 || r.h < 2) return;
   if (S.style === 'solid') {
     ctx.save(); ctx.fillStyle = '#1b1b1b';
     ctx.beginPath(); shape(ctx, r); ctx.fill(); ctx.restore();
     return;
   }
-  if (S.style === 'pixel') {
-    const n = Math.round(14 - 9 * S.strength); // blocks across the face
-    const nw = Math.max(2, n), nh = Math.max(2, Math.round(n * h / w));
-    small.width = nw; small.height = nh;
-    smctx.imageSmoothingEnabled = true;
-    smctx.drawImage(ctx.canvas, x, y, w, h, 0, 0, nw, nh);
-    ctx.save(); ctx.imageSmoothingEnabled = false;
-    ctx.drawImage(small, 0, 0, nw, nh, x, y, w, h);
-    ctx.restore();
-    return;
-  }
-  // blur: shrink in two steps, then enlarge smoothly, clipped to an ellipse
-  const n = Math.round(10 - 7 * S.strength);
-  const mw = Math.max(4, Math.min(48, Math.round(w / 4))), mh = Math.max(4, Math.round(mw * h / w));
-  mid.width = mw; mid.height = mh;
-  midctx.imageSmoothingEnabled = true; midctx.imageSmoothingQuality = 'high';
-  midctx.drawImage(ctx.canvas, x, y, w, h, 0, 0, mw, mh);
-  const nw = Math.max(2, n), nh = Math.max(2, Math.round(n * h / w));
-  small.width = nw; small.height = nh;
-  smctx.imageSmoothingEnabled = true; smctx.imageSmoothingQuality = 'high';
-  smctx.drawImage(mid, 0, 0, mw, mh, 0, 0, nw, nh);
+  // how many blocks across the face: fewer = stronger
+  const n = S.style === 'pixel' ? Math.round(14 - 9 * S.strength) : Math.round(10 - 7 * S.strength);
+  const L = levelFor(ctx, Math.max(2, n) / r.w);
+  // source rectangle in the small version, kept inside its edges (some browsers draw nothing otherwise)
+  const pad = S.style === 'pixel' ? 0 : 0.5 / L.k;   // a little extra so the soft edge reaches the border
+  let x0 = Math.max(0, r.x - pad), y0 = Math.max(0, r.y - pad), x1 = Math.min(W, r.x + r.w + pad), y1 = Math.min(H, r.y + r.h + pad);
+  if (x1 - x0 < 1 || y1 - y0 < 1) return;
   ctx.save();
   ctx.beginPath(); shape(ctx, r); ctx.clip();
-  ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
-  // draw slightly beyond the region so the smooth edge reaches the ellipse border
-  const px = w / nw, py = h / nh;
-  ctx.drawImage(small, 0, 0, nw, nh, x - px / 2, y - py / 2, w + px, h + py);
+  ctx.imageSmoothingEnabled = S.style !== 'pixel'; ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(L.c, x0 * L.k, y0 * L.k, (x1 - x0) * L.k, (y1 - y0) * L.k, x0, y0, x1 - x0, y1 - y0);
   ctx.restore();
 }
 
@@ -924,13 +933,12 @@ function frameItems(t) {
 function renderFrame(ctx, video, t, outlines) {
   const W = ctx.canvas.width, H = ctx.canvas.height;
   ctx.drawImage(video, 0, 0, W, H);
+  frameStamp++; levelSource = video;
   const items = frameItems(t);
   const shown = [];
-  for (const it of items) {
-    const r = region(it.b, W, H, it.tr.area);
-    if (it.bl) applyEffect(ctx, r);
-    shown.push({ tr: it.tr, r, bl: it.bl });
-  }
+  for (const it of items) shown.push({ tr: it.tr, r: region(it.b, W, H, it.tr.area), bl: it.bl });
+  if (shown.some((x) => x.bl) && S.style !== 'solid') levelFor(ctx, 0.1);   // make the small versions from the clean frame
+  for (const x of shown) if (x.bl) applyEffect(ctx, x.r);
   if (outlines) {
     const lw = Math.max(2, W / 400);
     ctx.save(); ctx.lineWidth = lw; ctx.font = `600 ${Math.max(12, Math.round(W / 45))}px system-ui, sans-serif`;
@@ -960,7 +968,8 @@ function enterEdit() {
   $('scrub').max = S.duration.toFixed(2);
   renderPeople();
   menuTrack = null; $('faceMenu').hidden = true;
-  S.cardLimit = 120; S.showBrief = false;
+  S.cardLimit = 120; S.showBrief = false; S.blurMode = 'pick';
+  $('modeExcept').setAttribute('aria-pressed', 'false'); $('modePick').setAttribute('aria-pressed', 'true'); $('peopleUndo').hidden = true;
   manualCount = 0; if (follow) follow.cancel = true; setPlacing(false);
   show('stepEdit');
   // jump to the first face, if any
@@ -971,10 +980,10 @@ function enterEdit() {
 
 function renderPeople() {
   const box = $('people'); box.innerHTML = '';
-  $('peopleHint').textContent = S.people.length
-    ? 'Tap a person to blur them. If someone shows up twice, tap both.'
-    : 'No faces were found. Try the Thorough scan, or a video where faces are clearly visible.';
-  const briefAll = S.people.filter((p) => p.time < 1.5 && !p.selected && !p.manual);
+  $('peopleHint').textContent = !S.people.length ? 'No faces were found. Try the Thorough scan, or a video where faces are clearly visible.'
+    : S.blurMode === 'except' ? 'Everyone is blurred. Tap the people who may stay visible. If someone appears on several cards, tap each of them.'
+    : 'Tap the people to blur. If someone appears on several cards, tap each of them. Tip: if most people need blurring, choose “Blur everyone, except…”.';
+  const briefAll = S.people.filter((p) => p.time < 1.5 && !p.manual && (S.blurMode === 'except' || !p.selected));
   const mainAll = S.people.filter((p) => !briefAll.includes(p));
   const limit = S.cardLimit || 120;
   const main = mainAll.slice(0, limit);
@@ -994,7 +1003,7 @@ function renderPeople() {
     const peek = document.createElement('span'); peek.className = 'btn peek'; peek.textContent = 'Show'; peek.setAttribute('role', 'button');
     peek.addEventListener('click', (e) => { e.stopPropagation(); pausePreview(); seekPreview(p.first + 0.05); pv.scrollIntoView({ behavior: 'smooth', block: 'center' }); });
     b.appendChild(peek);
-    b.addEventListener('click', () => { p.selected = !p.selected; p.tracks.forEach((t) => t.override = null); renderPeople(); drawPreview(); updateExportHint(); });
+    b.addEventListener('click', () => togglePerson(p));
     (brief.includes(p) ? more.querySelector('.people') : box).appendChild(b);
   }
   if (mainAll.length > limit || (S.showBrief && briefAll.length > limit)) {
@@ -1027,6 +1036,11 @@ document.querySelectorAll('[data-quality]').forEach((b) => b.addEventListener('c
   document.querySelectorAll('[data-quality]').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
   updateQualityHint();
 }));
+
+function togglePerson(p) {
+  p.selected = !p.selected; p.tracks.forEach((t) => t.override = null);
+  renderPeople(); drawPreview(); updateExportHint();
+}
 
 function updateExportHint() {
   updateQualityHint();
@@ -1366,8 +1380,15 @@ document.querySelectorAll('[data-style]').forEach((b) => b.addEventListener('cli
 }));
 $('strength').addEventListener('input', (e) => { S.strength = +e.target.value; drawPreview(); });
 $('size').addEventListener('input', (e) => { S.size = +e.target.value; drawPreview(); });
-$('selAll').addEventListener('click', () => { S.people.forEach((p) => { p.selected = true; p.tracks.forEach((t) => t.override = null); }); renderPeople(); drawPreview(); updateExportHint(); });
-$('selNone').addEventListener('click', () => { S.people.forEach((p) => { p.selected = false; p.tracks.forEach((t) => t.override = null); }); renderPeople(); drawPreview(); updateExportHint(); });
+function setBlurMode(m) {
+  S.blurMode = m;
+  $('modeExcept').setAttribute('aria-pressed', String(m === 'except')); $('modePick').setAttribute('aria-pressed', String(m === 'pick'));
+  S.people.forEach((p) => { if (!p.manual) { p.selected = m === 'except'; p.tracks.forEach((t) => t.override = null); } });
+  $('peopleUndo').hidden = true;
+  renderPeople(); drawPreview(); updateExportHint();
+}
+$('modeExcept').addEventListener('click', () => setBlurMode('except'));
+$('modePick').addEventListener('click', () => setBlurMode('pick'));
 $('toStart').addEventListener('click', () => { pausePreview(); show('stepPick'); });
 
 // ---------- export ----------
