@@ -51,10 +51,12 @@
   .person .meta { font-size: 12px; color: var(--muted); }
   .person .tag { position: absolute; top: 10px; left: 10px; font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 999px; background: rgba(0,0,0,.6); color: #fff; }
   .person[aria-pressed="true"] { border-color: var(--sel); }
+  .others-card { width: 100%; min-height: 64px; }
+  .others-card .tag { position: static; display: inline-block; margin-bottom: 4px; }
   details.more { grid-column: 1 / -1; margin-top: 4px; }
   details.more summary { cursor: pointer; color: var(--muted); padding: 6px 0; }
   .person[aria-pressed="true"] .tag { background: var(--sel); color: var(--accent-ink); }
-  .person[aria-pressed="true"] img { filter: blur(5px); }
+  .person[aria-pressed="true"] img { opacity: 0.85; }
   .person .peek { display: inline-block; margin-top: 4px; min-height: 0; padding: 3px 10px; font-size: 12px; border-radius: 999px; }
   input[type=range] { width: 100%; accent-color: var(--accent); }
   label.ctl { display: block; font-size: 14px; margin: 10px 0 4px; }
@@ -148,8 +150,10 @@
       <div id="faceMenu" class="note" hidden style="margin-top:10px">
         <div id="fmTitle" class="small" style="margin-bottom:8px"></div>
         <div class="row">
+          <button id="fmPerson" class="small"></button>
           <button id="fmToggle" class="small"></button>
           <button id="fmSplit" class="small">Different person from here</button>
+          <button id="fmMove" class="small" hidden>Move the blur here</button>
           <button id="fmEnd" class="small" hidden>Stop the blur here</button>
           <button id="fmStart" class="small" hidden>Start the blur here</button>
           <button id="fmRemove" class="small" hidden>Remove this blur</button>
@@ -525,7 +529,7 @@ function assign(dets, t, cut) {
 function addToTrack(tr, d, t) {
   const rel = reliable(d);
   tr.pts.push({ t, x: d.x, y: d.y, w: d.w, h: d.h, s: d.s, d: d.d, yaw: d.yaw, rel });
-  tr.lastT = t; tr.maxS = Math.max(tr.maxS, d.s);
+  tr.lastT = t; tr.lastDetT = t; tr.maxS = Math.max(tr.maxS, d.s);
   if (rel) {
     tr.lastRelT = t;
     tr.relN = (tr.relN || 0) + 1;
@@ -716,7 +720,7 @@ function finishTracks() {
   // Two appearances on the same face at the same time (e.g. a half-turned face found twice): merge them.
   const cIn = (o, r) => { const cx = o.x + o.w / 2, cy = o.y + o.h / 2; return cx > r.x && cx < r.x + r.w && cy > r.y && cy < r.y + r.h; };
   const atTime = new Map();
-  for (const tr of S.tracks) for (const q of tr.pts) { const k = q.t.toFixed(2); if (!atTime.has(k)) atTime.set(k, []); atTime.get(k).push([tr, q]); }
+  for (const tr of S.tracks) for (const q of tr.pts) { if (q.coast) continue; const k = q.t.toFixed(2); if (!atTime.has(k)) atTime.set(k, []); atTime.get(k).push([tr, q]); }
   const same = new Map();   // pair of appearances -> number of moments their boxes overlap
   for (const list of atTime.values()) {
     list.sort((a, b) => a[1].x - b[1].x);
@@ -732,8 +736,8 @@ function finishTracks() {
   const parent = new Map(S.tracks.map((tr) => [tr, tr]));
   const root = (x) => { while (parent.get(x) !== x) x = parent.get(x); return x; };
   for (const [A, B, n] of same.values()) {
-    const ta = new Set(A.pts.map((q) => q.t.toFixed(2)));
-    const common = B.pts.filter((q) => ta.has(q.t.toFixed(2))).length;
+    const ta = new Set(A.pts.filter((q) => !q.coast).map((q) => q.t.toFixed(2)));
+    const common = B.pts.filter((q) => !q.coast && ta.has(q.t.toFixed(2))).length;
     if (common >= 1 && n / common >= 0.6) { const ra = root(A), rb = root(B); if (ra !== rb) parent.set(rb, ra); }
   }
   const groups = new Map();
@@ -747,8 +751,57 @@ function finishTracks() {
     if (!N.thumb) { N.thumb = best.thumb; N.thumbScore = best.thumbScore; }
     out.push(N);
   }
+  for (const tr of out) {
+    let last = tr.pts.length - 1; while (last > 0 && tr.pts[last].coast) last--;
+    const anchor = tr.pts[last];
+    tr.pts = tr.pts.filter((q, i) => i <= last || Math.hypot(q.x - anchor.x, q.y - anchor.y) / anchor.w <= 2 * (q.t - anchor.t) + 0.5);
+    tr.lastT = tr.pts[tr.pts.length - 1].t;
+  }
   // flickers: one or two weak detections are usually not a face (a hand, the back of a head)
   S.tracks = out.filter((tr) => !(tr.pts.length <= 2 && tr.maxS < 0.7)).sort((a, b) => a.pts[0].t - b.pts[0].t);
+}
+
+// ---------- following heads that turned away ----------
+const hgCan = document.createElement('canvas'), hgCtx = hgCan.getContext('2d', { willReadFrequently: true });
+let headGray = null, HGW = 0, HGH = 0;
+function grayFrame() {
+  HGW = Math.min(640, dcan.width); HGH = Math.round(HGW * dcan.height / dcan.width);
+  if (hgCan.width !== HGW || hgCan.height !== HGH) { hgCan.width = HGW; hgCan.height = HGH; }
+  hgCtx.drawImage(dcan, 0, 0, HGW, HGH);
+  const d = hgCtx.getImageData(0, 0, HGW, HGH).data, g = new Float32Array(HGW * HGH);
+  for (let i = 0; i < g.length; i++) g[i] = 0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2];
+  headGray = g;
+}
+// the head around a face box (hair and some surroundings help to recognise it from the side or back)
+function headRect(q) {
+  const w = Math.round(q.w * 1.4 * HGW), h = Math.round(q.h * 1.5 * HGH);
+  const x = clamp(Math.round((q.x - q.w * 0.2) * HGW), 0, Math.max(0, HGW - w)), y = clamp(Math.round((q.y - q.h * 0.3) * HGH), 0, Math.max(0, HGH - h));
+  return { x, y, w, h, offX: q.x - x / HGW, offY: q.y - y / HGH };
+}
+function updateHeads(t) {
+  for (const tr of S.tracks) {
+    const q = tr.pts[tr.pts.length - 1];
+    if (q.t !== t || q.coast) continue;
+    const r = headRect(q);
+    if (r.w < 10 || r.h < 10 || r.w > HGW / 2) { tr.head = null; continue; }   // too small (or huge) to follow this way
+    const np = patch(headGray, HGW, r.x, r.y, r.w, r.h);
+    if (!tr.head || tr.head.w !== r.w || tr.head.h !== r.h) tr.head = { tpl0: np, tpl: Float32Array.from(np), w: r.w, h: r.h, offX: r.offX, offY: r.offY };
+    else { const a = tr.head.tpl; for (let i = 0; i < a.length; i++) a[i] = 0.7 * a[i] + 0.3 * np[i]; tr.head.tpl0 = np; tr.head.offX = r.offX; tr.head.offY = r.offY; }
+  }
+}
+function coastLost(t) {
+  for (const tr of S.tracks) {
+    if (!tr.head || tr.manual) continue;
+    const q = tr.pts[tr.pts.length - 1];
+    if (q.t >= t - 1e-6 || t - q.t > 0.5) continue;                 // seen now, or lost too long ago
+    if (t - (tr.lastDetT ?? q.t) > 4) continue;                      // at most 4 seconds without the face
+    const H = tr.head, cx = Math.round((q.x - H.offX) * HGW), cy = Math.round((q.y - H.offY) * HGH);
+    const m = matchNear(headGray, HGW, HGH, H.tpl0, H.tpl, H.w, H.h, cx, cy, Math.round(Math.max(H.w, H.h) * 0.6));
+    if (m.s < 0.6) { tr.head = null; continue; }                     // not sure any more: stop following
+    tr.pts.push({ t, x: m.x / HGW + H.offX, y: m.y / HGH + H.offY, w: q.w, h: q.h, s: 0.5, d: null, rel: false, coast: true });
+    tr.lastT = t;
+    if (m.s > 0.75) { const np = patch(headGray, HGW, m.x, m.y, H.w, H.h); for (let i = 0; i < H.tpl.length; i++) H.tpl[i] = 0.85 * H.tpl[i] + 0.15 * np[i]; }
+  }
 }
 
 // ---------- scanning ----------
@@ -799,10 +852,12 @@ async function scan() {
     lastT = t;
     dctx.drawImage(v, 0, 0, dcan.width, dcan.height);
     const cut = sceneCut();
+    grayFrame();
     const useTiles = S.mode === 'thorough' && i - lastTileI >= tileEvery;
     const dets = await detectFrame(t, useTiles);
     if (useTiles) { lastTileI = i; tileEvery = dets.tileOnly > 0 ? 2 : Math.min(5, tileEvery + 1); }
     assign(dets, t, cut);
+    if (!cut) { coastLost(t); updateHeads(t); } else S.tracks.forEach((tr) => { tr.head = null; });
     // live view
     sctx.drawImage(dcan, 0, 0, scanView.width, scanView.height);
     sctx.lineWidth = 3; sctx.strokeStyle = '#6d8dff';
@@ -846,12 +901,12 @@ function boxAt(tr, t) {
   // in "blur everyone" mode, keep each blur a little longer before and after the face is seen (safer)
   const p = tr.pts, half = S.sampleDt * 0.75 + (S.blurMode === 'except' ? 0.35 : 0.1);
   if (t < p[0].t - half || t > p[p.length - 1].t + half) return null;
-  if (t <= p[0].t) return { x: p[0].x, y: p[0].y, w: p[0].w, h: p[0].h, real: true };
-  if (t >= p[p.length - 1].t) { const q = p[p.length - 1]; return { x: q.x, y: q.y, w: q.w, h: q.h, real: true }; }
+  if (t <= p[0].t) return { x: p[0].x, y: p[0].y, w: p[0].w, h: p[0].h, real: !p[0].coast };
+  if (t >= p[p.length - 1].t) { const q = p[p.length - 1]; return { x: q.x, y: q.y, w: q.w, h: q.h, real: !q.coast }; }
   let lo = 0, hi = p.length - 1;
   while (hi - lo > 1) { const m = (lo + hi) >> 1; if (p[m].t <= t) lo = m; else hi = m; }
   const a = p[lo], b = p[hi], gap = b.t - a.t, k = (t - a.t) / (gap || 1);
-  const lerp = (real) => ({ x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k, w: a.w + (b.w - a.w) * k, h: a.h + (b.h - a.h) * k, real });
+  const lerp = (real) => ({ x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k, w: a.w + (b.w - a.w) * k, h: a.h + (b.h - a.h) * k, real: real && !a.coast && !b.coast });
   if (gap <= S.sampleDt * 1.6) return lerp(true);              // seen in both neighbouring scans
   const jump = Math.hypot((b.x + b.w / 2) - (a.x + a.w / 2), (b.y + b.h / 2) - (a.y + a.h / 2)) / Math.max(a.w, b.w);
   if (gap <= 0.6 && jump <= 1.5) return lerp(false);           // short miss, small move
@@ -968,7 +1023,7 @@ function enterEdit() {
   $('scrub').max = S.duration.toFixed(2);
   renderPeople();
   menuTrack = null; $('faceMenu').hidden = true;
-  S.cardLimit = 120; S.showBrief = false; S.blurMode = 'pick';
+  S.cardLimit = 24; S.briefLimit = 60; S.showBrief = false; S.blurMode = 'pick';
   $('modeExcept').setAttribute('aria-pressed', 'false'); $('modePick').setAttribute('aria-pressed', 'true'); $('peopleUndo').hidden = true;
   manualCount = 0; if (follow) follow.cancel = true; setPlacing(false);
   show('stepEdit');
@@ -978,23 +1033,19 @@ function enterEdit() {
   updateExportHint();
 }
 
+// Cards: the people who are on screen for a while get their own card. Everybody else (seen only briefly:
+// passers-by, half-hidden faces, short pieces of someone) is grouped on one "everyone else" card.
+// seconds on screen for an own card: 3 s, a bit more for long videos (up to 8 s for videos of 7 minutes or longer)
+const mainTime = () => Math.round(clamp((S.duration || 0) * 0.02, 3, 8));
 function renderPeople() {
   const box = $('people'); box.innerHTML = '';
   $('peopleHint').textContent = !S.people.length ? 'No faces were found. Try the Thorough scan, or a video where faces are clearly visible.'
-    : S.blurMode === 'except' ? 'Everyone is blurred. Tap the people who may stay visible. If someone appears on several cards, tap each of them.'
-    : 'Tap the people to blur. If someone appears on several cards, tap each of them. Tip: if most people need blurring, choose “Blur everyone, except…”.';
-  const briefAll = S.people.filter((p) => p.time < 1.5 && !p.manual && (S.blurMode === 'except' || !p.selected));
-  const mainAll = S.people.filter((p) => !briefAll.includes(p));
-  const limit = S.cardLimit || 120;
-  const main = mainAll.slice(0, limit);
-  const brief = S.showBrief ? briefAll.slice(0, limit) : [];
-  let more = null;
-  if (briefAll.length) {
-    more = document.createElement('details'); more.className = 'more'; more.open = !!S.showBrief;
-    more.innerHTML = `<summary class="small">${briefAll.length} more ${briefAll.length === 1 ? 'face' : 'faces'} seen only briefly (under 1.5 s)</summary><div class="people"></div>`;
-    more.addEventListener('toggle', () => { if (S.showBrief !== more.open) { S.showBrief = more.open; renderPeople(); } });
-  }
-  for (const p of main.concat(brief)) {
+    : S.blurMode === 'except' ? 'Everyone is blurred. Tap the people who may stay visible. Tip: you can also tap a face in the preview.'
+    : 'Tap the people to blur. Tip: you can also tap a face in the preview. If most people need blurring, choose “Blur everyone, except…”.';
+  const isMain = (p) => p.manual || p.touched || p.time >= mainTime();
+  const mainAll = S.people.filter(isMain), rest = S.people.filter((p) => !isMain(p));
+  const limit = S.cardLimit || 24;
+  const card = (p, parent) => {
     const b = document.createElement('button');
     b.className = 'person'; b.setAttribute('aria-pressed', String(p.selected));
     const changed = p.tracks.filter((t) => t.override !== null).length;
@@ -1004,15 +1055,34 @@ function renderPeople() {
     peek.addEventListener('click', (e) => { e.stopPropagation(); pausePreview(); seekPreview(p.first + 0.05); pv.scrollIntoView({ behavior: 'smooth', block: 'center' }); });
     b.appendChild(peek);
     b.addEventListener('click', () => togglePerson(p));
-    (brief.includes(p) ? more.querySelector('.people') : box).appendChild(b);
-  }
-  if (mainAll.length > limit || (S.showBrief && briefAll.length > limit)) {
+    parent.appendChild(b);
+  };
+  for (const p of mainAll.slice(0, limit)) card(p, box);
+  if (mainAll.length > limit) {
     const mb = document.createElement('button'); mb.className = 'small'; mb.style.gridColumn = '1 / -1';
-    mb.textContent = 'Show more people';
-    mb.addEventListener('click', () => { S.cardLimit = limit + 120; renderPeople(); });
+    mb.textContent = `Show more people (${mainAll.length - limit} more)`;
+    mb.addEventListener('click', () => { S.cardLimit = limit + 24; renderPeople(); });
     box.appendChild(mb);
   }
-  if (more) box.appendChild(more);
+  if (rest.length) {
+    // one card for everybody else
+    const nb = rest.filter((p) => p.selected).length;
+    const state = nb === rest.length ? 'Blurred' : nb === 0 ? 'Visible' : `${nb} of ${rest.length} blurred`;
+    const g = document.createElement('div'); g.className = 'others'; g.style.gridColumn = '1 / -1';
+    g.innerHTML = `<button class="person others-card" aria-pressed="${nb === rest.length}"><span class="tag">${state}</span>
+      <div class="name">Everyone else</div><div class="meta">${rest.length} ${rest.length === 1 ? 'face' : 'faces'} seen for a short time (under ${mainTime()} s): passers-by, half-hidden faces, short glimpses</div></button>
+      <details class="more"${S.showBrief ? ' open' : ''}><summary class="small">Show them one by one</summary><div class="people"></div></details>`;
+    g.querySelector('.others-card').addEventListener('click', () => {
+      const now = nb !== rest.length;   // blur all of them, or (if all were blurred) none
+      rest.forEach((p) => { p.selected = now; p.tracks.forEach((t) => t.override = null); });
+      renderPeople(); drawPreview(); updateExportHint();
+    });
+    const det = g.querySelector('details');
+    det.addEventListener('toggle', () => { if (S.showBrief !== det.open) { S.showBrief = det.open; renderPeople(); } });
+    if (S.showBrief) { const inner = det.querySelector('.people'); for (const p of rest.slice(0, S.briefLimit || 60)) card(p, inner);
+      if (rest.length > (S.briefLimit || 60)) { const mb = document.createElement('button'); mb.className = 'small'; mb.style.gridColumn = '1 / -1'; mb.textContent = 'Show more'; mb.addEventListener('click', () => { S.briefLimit = (S.briefLimit || 60) + 60; renderPeople(); }); inner.appendChild(mb); } }
+    box.appendChild(g);
+  }
 }
 
 function exportPlan() {
@@ -1038,7 +1108,7 @@ document.querySelectorAll('[data-quality]').forEach((b) => b.addEventListener('c
 }));
 
 function togglePerson(p) {
-  p.selected = !p.selected; p.tracks.forEach((t) => t.override = null);
+  p.selected = !p.selected; p.touched = true; p.tracks.forEach((t) => t.override = null);
   renderPeople(); drawPreview(); updateExportHint();
 }
 
@@ -1125,7 +1195,7 @@ function setPlacing(on) {
   $('addHint').textContent = on ? 'Tap a face, or drag a box (for example around a whole row).' : '';
 }
 $('addBtn').addEventListener('click', () => { pausePreview(); drawPreview(); menuTrack = null; $('faceMenu').hidden = true; setPlacing(true); });
-$('addCancel').addEventListener('click', () => { if (follow) follow.cancel = true; setPlacing(false); drawPreview(); });
+$('addCancel').addEventListener('click', () => { if (follow) follow.cancel = true; moving = null; setPlacing(false); drawPreview(); });
 pv.addEventListener('pointerdown', (e) => {
   if (!placing) return;
   e.preventDefault(); pv.setPointerCapture(e.pointerId);
@@ -1159,6 +1229,7 @@ pv.addEventListener('pointerup', (e) => {
   }
   box.w = Math.max(box.w, 0.01); box.h = Math.max(box.h, 0.01);
   setPlacing(false);
+  if (moving) { const tr = moving; moving = null; box.w = tr.pts[0].w; box.h = tr.pts[0].h; box.x = a.x - box.w / 2; box.y = a.y - box.h / 2; moveManual(tr, box, v.currentTime); return; }
   addManualBlur(box, v.currentTime);
 });
 
@@ -1249,7 +1320,23 @@ function matchNear(g, W, H, tplA, tplB, tw, th, cx, cy, rad) {
 async function addManualBlur(box, t0) {
   const tr = { id: nextTrackId++, pts: [], sum: new Float32Array(128), n: 0, mean: new Float32Array(128), relN: 0,
                lastT: t0, thumb: null, thumbScore: 1, thumbT: t0, override: null, person: null, maxS: 1, manual: true };
-  const pt = (t, x, y) => ({ t: +t.toFixed(3), x, y, w: box.w, h: box.h, s: 1, d: new Float32Array(128), rel: false });
+  await seekTo(v, t0);
+  dctx.drawImage(v, 0, 0, dcan.width, dcan.height);
+  tr.thumb = makeThumb({ x: box.x, y: box.y, w: box.w, h: box.h });
+  const cancelled = await followFrom(tr, box, t0, [1, -1]);
+  const p = makePerson([tr]);
+  manualCount++;
+  p.manual = true; p.selected = true; p.label = 'Added blur ' + manualCount; p.short = 'A' + manualCount;
+  S.tracks.push(tr); S.people.push(p);
+  await seekTo(v, t0);
+  renderPeople(); updateExportHint(); drawPreview();
+  menuTrack = tr;
+  showFaceMenu(`Blur added from ${fmt(tr.pts[0].t)} to ${fmt(tr.lastT)}${cancelled ? ' (stopped early)' : ''}. Play the preview to check it stays on the face. If it slides off, pause there, tap it and choose <b>Move the blur here</b>.`);
+}
+
+// Follow the face in `box` from time t0, forwards and/or backwards, adding positions to the track.
+async function followFrom(tr, box, t0, dirs) {
+  const pt = (t, x, y, hold) => ({ t: +t.toFixed(3), x, y, w: box.w, h: box.h, s: 1, d: null, rel: false, hold });
   // picture size so the face is about 32 pixels wide: small enough to be quick, big enough to recognise
   const GW = Math.round(clamp(32 / box.w, 160, 960)), GH = Math.round(GW * S.vh / S.vw);
   gcan.width = GW; gcan.height = GH;
@@ -1260,42 +1347,70 @@ async function addManualBlur(box, t0) {
   const offX = box.x - sx / GW, offY = box.y - sy / GH;   // where the face sits inside the matched patch
   const tpl0 = patch(startG, GW, sx, sy, tw, th);
   const at = (x, y) => [x / GW + offX, y / GH + offY];
+  tr.pts = tr.pts.filter((q) => Math.abs(q.t - t0) > 0.01);
   tr.pts.push(pt(t0, ...at(sx, sy)));
-  // thumbnail of the chosen spot
-  dctx.drawImage(v, 0, 0, dcan.width, dcan.height);
-  tr.thumb = makeThumb({ x: box.x, y: box.y, w: box.w, h: box.h });
+  // a face the app did find at this moment, close to where we think the face is: use its exact position
+  const snap = (t, x0, y0) => {
+    let best = null, bd = 0.5;
+    for (const o of S.tracks) {
+      if (o.manual || o.area) continue;
+      const b = boxAt(o, t); if (!b || !b.real) continue;
+      if (b.w < box.w * 0.6 || b.w > box.w * 1.6) continue;
+      const d = Math.hypot((b.x + b.w / 2) - (x0 + box.w / 2), (b.y + b.h / 2) - (y0 + box.h / 2)) / box.w;
+      if (d < bd) { bd = d; best = b; }
+    }
+    return best ? [best.x + best.w / 2 - box.w / 2, best.y + best.h / 2 - box.h / 2] : null;
+  };
   follow = { cancel: false }; setPlacing(false);
-  const step = 0.1, total = Math.max(0.1, S.duration);
-  let done = 0;
-  for (const dir of [1, -1]) {
-    let tpl = Float32Array.from(tpl0), x = sx, y = sy, bad = 0;
+  const step = 0.1;
+  for (const dir of dirs) {
+    let tpl = Float32Array.from(tpl0), x = sx, y = sy, lostFor = 0;
     if (dir === 1) { v.playbackRate = 4; } else { v.pause(); v.playbackRate = 1; }
     for (let t = t0 + dir * step; t >= 0 && t < S.duration - 0.02; t += dir * step) {
       if (follow.cancel) break;
       const g = await grayAt(t, dir === 1);
-      const m = matchNear(g, GW, GH, tpl0, tpl, tw, th, x, y, Math.round(Math.max(tw, th) * 0.6));
-      if (m.s < 0.55) { if (++bad >= 3) break; continue; }   // lost it (face hidden or gone): stop following
-      bad = 0; x = m.x; y = m.y;
-      tr.pts.push(pt(t, ...at(x, y)));
+      const rad = Math.round(Math.max(tw, th) * (lostFor ? 1.2 : 0.6));   // search wider after losing it
+      const m = matchNear(g, GW, GH, tpl0, tpl, tw, th, x, y, rad);
+      if (m.s < 0.55) {
+        // lost (turned away, hand in front): keep the blur where the face was for up to 1.5 s and keep looking
+        lostFor += step;
+        if (lostFor > 1.5) break;
+        const last = tr.pts.reduce((a, b) => (Math.abs(b.t - t) < Math.abs(a.t - t) ? b : a));
+        tr.pts.push(pt(t, last.x, last.y, true));
+        continue;
+      }
+      lostFor = 0; x = m.x; y = m.y;
+      let [fx, fy] = at(x, y);
+      const sn = snap(t, fx, fy);
+      if (sn) { [fx, fy] = sn; x = clamp(Math.round((fx - offX) * GW), 0, GW - tw); y = clamp(Math.round((fy - offY) * GH), 0, GH - th); }
+      tr.pts.push(pt(t, fx, fy));
       if (m.s > 0.7) { const np = patch(g, GW, x, y, tw, th); for (let i = 0; i < tpl.length; i++) tpl[i] = 0.85 * tpl[i] + 0.15 * np[i]; }
-      done += step;
       $('addHint').textContent = `Following the face… ${fmt(t)}`;
       if (tr.pts.length % 5 === 0) await sleep(0);
     }
+    // don't end on "kept where it was" positions: the face was not found again there
+    tr.pts.sort((a, b) => a.t - b.t);
+    if (dir === 1) { while (tr.pts.length > 1 && tr.pts[tr.pts.length - 1].hold && tr.pts[tr.pts.length - 1].t > t0) tr.pts.pop(); }
+    else { while (tr.pts.length > 1 && tr.pts[0].hold && tr.pts[0].t < t0) tr.pts.shift(); }
   }
   v.pause(); v.playbackRate = 1;
   tr.pts.sort((a, b) => a.t - b.t);
   tr.lastT = tr.pts[tr.pts.length - 1].t;
-  const p = makePerson([tr]);
-  manualCount++;
-  p.manual = true; p.selected = true; p.label = 'Added blur ' + manualCount; p.short = 'A' + manualCount;
-  S.tracks.push(tr); S.people.push(p);
   const cancelled = follow.cancel;
   follow = null; setPlacing(false);
-  await seekTo(v, t0);
-  renderPeople(); updateExportHint(); drawPreview();
+  return cancelled;
+}
+
+// "Move the blur here": tap the right spot; the blur is corrected from this moment on.
+let moving = null;
+async function moveManual(tr, box, t) {
+  tr.pts = tr.pts.filter((q) => q.t < t - 0.01);
+  await followFrom(tr, box, t, [1]);
+  if (tr.person) { tr.person.first = tr.pts[0].t; tr.person.time = tr.lastT - tr.pts[0].t + 0.1; }
+  await seekTo(v, t);
+  renderPeople(); drawPreview();
   menuTrack = tr;
-  showFaceMenu(`Blur added from ${fmt(tr.pts[0].t)} to ${fmt(tr.lastT)}${cancelled ? ' (stopped early)' : ''}. Play the preview to check it stays on the face.`);
+  showFaceMenu(`Blur moved. It now follows the face from ${fmt(t)} to ${fmt(tr.lastT)}.`);
 }
 
 function trimManual(keepBefore) {
@@ -1308,6 +1423,11 @@ function trimManual(keepBefore) {
   renderPeople(); drawPreview(); showFaceMenu();
 }
 $('fmEnd').addEventListener('click', () => trimManual(true));
+$('fmMove').addEventListener('click', () => {
+  if (!menuTrack || !menuTrack.manual) return;
+  moving = menuTrack; $('faceMenu').hidden = true; setPlacing(true);
+  $('addHint').textContent = 'Tap the face where the blur should be (from this moment on).';
+});
 $('fmStart').addEventListener('click', () => trimManual(false));
 $('fmRemove').addEventListener('click', () => {
   const tr = menuTrack; if (!tr || !tr.manual) return;
@@ -1321,13 +1441,15 @@ function showFaceMenu(note) {
   if (!menuTrack || !S.tracks.includes(menuTrack)) { m.hidden = true; return; }
   const tr = menuTrack, bl = isBlurred(tr);
   $('fmTitle').innerHTML = `<b>${tr.person.label}</b>, on screen ${fmt(tr.pts[0].t)}–${fmt(tr.pts[tr.pts.length - 1].t + S.sampleDt)} · ${bl ? 'blurred' : 'not blurred'}` + (note ? `<br>${note}` : '');
-  $('fmToggle').textContent = bl ? 'Don\'t blur this appearance' : 'Blur this appearance';
+  $('fmToggle').textContent = bl ? 'Only this moment: don\'t blur' : 'Only this moment: blur';
+  $('fmPerson').textContent = tr.person.selected ? 'Don\'t blur this person' : 'Blur this person';
   const man = !!tr.manual;
   $('fmSplit').hidden = man; $('fmHelp').hidden = man;
-  $('fmEnd').hidden = !man; $('fmStart').hidden = !man; $('fmRemove').hidden = !man; $('fmHelpManual').hidden = !man;
+  $('fmEnd').hidden = !man; $('fmStart').hidden = !man; $('fmMove').hidden = !man || !!tr.area; $('fmRemove').hidden = !man; $('fmHelpManual').hidden = !man;
   m.hidden = false;
 }
 $('fmClose').addEventListener('click', () => { menuTrack = null; $('faceMenu').hidden = true; });
+$('fmPerson').addEventListener('click', () => { const tr = menuTrack; if (!tr) return; togglePerson(tr.person); showFaceMenu(); });
 $('fmToggle').addEventListener('click', () => {
   const tr = menuTrack; if (!tr) return;
   const now = !isBlurred(tr);
@@ -1383,7 +1505,7 @@ $('size').addEventListener('input', (e) => { S.size = +e.target.value; drawPrevi
 function setBlurMode(m) {
   S.blurMode = m;
   $('modeExcept').setAttribute('aria-pressed', String(m === 'except')); $('modePick').setAttribute('aria-pressed', String(m === 'pick'));
-  S.people.forEach((p) => { if (!p.manual) { p.selected = m === 'except'; p.tracks.forEach((t) => t.override = null); } });
+  S.people.forEach((p) => { if (!p.manual) { p.selected = m === 'except'; p.touched = false; p.tracks.forEach((t) => t.override = null); } });
   $('peopleUndo').hidden = true;
   renderPeople(); drawPreview(); updateExportHint();
 }
