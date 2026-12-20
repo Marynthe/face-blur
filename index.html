@@ -172,6 +172,11 @@
       </div>
       <p id="peopleHint" class="small muted" style="margin:0 0 10px"></p>
       <p id="peopleUndo" class="small" style="margin:0 0 10px" hidden></p>
+      <div id="samePanel" class="note" hidden style="margin:0 0 10px">
+        <div id="sameText" class="small" style="margin-bottom:8px"></div>
+        <div id="sameCards" class="people" style="grid-template-columns: repeat(auto-fill, minmax(64px, 1fr))"></div>
+        <div class="row" style="margin-top:8px"><button id="sameYes" class="small primary"></button><button id="sameNo" class="small">No</button></div>
+      </div>
       <div class="people" id="people"></div>
     </div>
 
@@ -375,15 +380,15 @@ function iou(a, b) {
 function dist(a, b) { let s = 0; for (let i = 0; i < a.length; i++) { const d = a[i] - b[i]; s += d * d; } return Math.sqrt(s); }
 
 async function detectOn(canvas, ox, oy, sx, W, H) {
-  const opts = new faceapi.SsdMobilenetv1Options({ minConfidence: 0.3, maxResults: 200 });
+  const opts = new faceapi.SsdMobilenetv1Options({ minConfidence: 0.25, maxResults: 200 });
   const res = await faceapi.detectAllFaces(canvas, opts);
   return res.map((r) => ({ x: (ox + r.box.x * sx) / W, y: (oy + r.box.y * sx) / H, w: (r.box.width * sx) / W, h: (r.box.height * sx) / H, s: r.score }))
     .filter((d) => d.w > 0.004 && d.h > 0.004);
 }
 
-async function detectFrame(t, useTiles) {
+async function detectFrame(t, useTiles, halvesOnly) {
   const W = dcan.width, H = dcan.height;
-  let dets = await detectOn(dcan, 0, 0, 1, W, H);
+  let dets = halvesOnly ? [] : await detectOn(dcan, 0, 0, 1, W, H);
   const fullCount = dets.length;
   if (useTiles) {
     // Look again at two overlapping, roughly square halves (left/right, or top/bottom for an upright video).
@@ -415,7 +420,7 @@ async function detectFrame(t, useTiles) {
   for (const d of big0) {
     let best = 0, second = 0, bt = null;
     for (const q of preds) { const o = iou(q.b, d); if (o > best) { second = best; best = o; bt = q.tr; } else if (o > second) second = o; }
-    if (bt && best >= 0.5 && second < 0.1 && bt.lastRelT !== undefined && t - bt.lastRelT < 1.0) out.push({ ...d, d: null, yaw: 0 });
+    if (bt && best >= 0.5 && second < 0.1 && bt.lastRelT !== undefined && t - bt.lastRelT < 2.0) out.push({ ...d, d: null, yaw: 0 });
     else big.push(d);
   }
   if (big.length) {
@@ -701,6 +706,26 @@ function groupPeople() {
     A.tracks.push(...B.tracks); B.tracks = []; owner.set(B, A);
   }
   clusters = clusters.filter((c) => c.tracks.length);
+  // 3. same clothes and same hair, never on screen at the same time: the same person (only when very sure)
+  {
+    const TH = 0.92, pairs = [];
+    const C = clusters.filter((c) => (c.sig = lookSig(c.tracks)));
+    for (let i = 0; i < C.length; i++) for (let j = i + 1; j < C.length; j++) {
+      const sc = Math.min(bcoef(C[i].sig.c, C[j].sig.c), bcoef(C[i].sig.h, C[j].sig.h));
+      if (sc > TH) pairs.push([sc, C[i], C[j]]);
+    }
+    pairs.sort((x, y) => y[0] - x[0]);
+    const own = new Map(C.map((c) => [c, c]));
+    const top2 = (c) => { while (own.get(c) !== c) c = own.get(c); return c; };
+    for (const [, a, b] of pairs) {
+      const A = top2(a), B = top2(b);
+      if (A === B || overlaps(A, B)) continue;
+      A.sig = null; B.sig = null;
+      if (lookScore(A, B, TH) <= TH) continue;
+      A.tracks.push(...B.tracks); B.tracks = []; A.sig = null; own.set(B, A);
+    }
+    clusters = clusters.filter((c) => c.tracks.length);
+  }
   const people = clusters.map((c) => {
     let time = 0, thumb = null, ts = -1;
     for (const tr of c.tracks) {
@@ -735,6 +760,13 @@ function finishTracks() {
   }
   const parent = new Map(S.tracks.map((tr) => [tr, tr]));
   const root = (x) => { while (parent.get(x) !== x) x = parent.get(x); return x; };
+  const ofPoint = new Map(); for (const tr of S.tracks) for (const q of tr.pts) ofPoint.set(q, tr);
+  for (const [pa, pb] of S.links || []) {
+    const A = ofPoint.get(pa), B = ofPoint.get(pb);
+    if (!A || !B || A === B) continue;
+    if (A.relN && B.relN && dist(A.mean, B.mean) > 0.55) continue;
+    const ra = root(A), rb = root(B); if (ra !== rb) parent.set(rb, ra);
+  }
   for (const [A, B, n] of same.values()) {
     const ta = new Set(A.pts.filter((q) => !q.coast).map((q) => q.t.toFixed(2)));
     const common = B.pts.filter((q) => !q.coast && ta.has(q.t.toFixed(2))).length;
@@ -745,7 +777,8 @@ function finishTracks() {
   const out = [];
   for (const g of groups.values()) {
     if (g.length === 1) { out.push(g[0]); continue; }
-    const byT = new Map(); for (const tr of g) for (const q of tr.pts) { const k = q.t.toFixed(2); if (!byT.has(k) || byT.get(k).s < q.s) byT.set(k, q); }
+    const better = (a, b) => (!a.coast !== !b.coast ? !a.coast : a.s > b.s);
+    const byT = new Map(); for (const tr of g) for (const q of tr.pts) { const k = q.t.toFixed(2); if (!byT.has(k) || better(q, byT.get(k))) byT.set(k, q); }
     const best = g.reduce((a, b) => (a.thumbScore >= b.thumbScore ? a : b));
     const N = trackFromPts([...byT.values()].sort((a, b) => a.t - b.t), best);
     if (!N.thumb) { N.thumb = best.thumb; N.thumbScore = best.thumbScore; }
@@ -770,7 +803,71 @@ function grayFrame() {
   hgCtx.drawImage(dcan, 0, 0, HGW, HGH);
   const d = hgCtx.getImageData(0, 0, HGW, HGH).data, g = new Float32Array(HGW * HGH);
   for (let i = 0; i < g.length; i++) g[i] = 0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2];
-  headGray = g;
+  headGray = g; headRGBA = d;
+}
+// ---------- clothing and hair colours ----------
+// Within one video people keep the same clothes and hair. Their colours help to recognise someone
+// whose face is small, turned, or hidden behind glasses, where the face "fingerprint" doesn't work.
+let headRGBA = null;
+function colorHist(x0, y0, x1, y1) {
+  x0 = Math.max(0, Math.round(x0)); y0 = Math.max(0, Math.round(y0)); x1 = Math.min(HGW, Math.round(x1)); y1 = Math.min(HGH, Math.round(y1));
+  if (x1 - x0 < 3 || y1 - y0 < 2) return null;
+  const h = new Float32Array(192), d = headRGBA;
+  for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+    const i = (y * HGW + x) * 4, r = d[i], g = d[i + 1], b = d[i + 2];
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b), c = mx - mn;
+    let hue = 0;
+    if (c > 0) hue = mx === r ? ((g - b) / c + 6) % 6 : mx === g ? (b - r) / c + 2 : (r - g) / c + 4;
+    const sat = mx ? c / mx : 0;
+    h[Math.min(11, Math.floor(hue * 2)) * 16 + Math.min(3, Math.floor(sat * 4)) * 4 + Math.min(3, mx >> 6)]++;   // 12 hues x 4 saturations x 4 brightnesses
+  }
+  return h;
+}
+function measureColors(t) {
+  for (const tr of S.tracks) {
+    const q = tr.pts[tr.pts.length - 1];
+    if (q.t !== t || q.coast || q.ch !== undefined) continue;
+    const cx = (q.x + q.w / 2) * HGW, fw = q.w * HGW, fh = q.h * HGH, top = q.y * HGH;
+    // clothes: below the chin, about shoulder wide (only if enough of it is in the picture)
+    const ty0 = top + 1.25 * fh, ty1 = Math.min(HGH, top + 2.8 * fh);
+    q.ch = (ty1 - ty0) / (1.55 * fh) >= 0.6 ? colorHist(cx - 0.9 * fw, ty0, cx + 0.9 * fw, ty1) : null;
+    // hair: just above and around the forehead
+    q.hh = colorHist(cx - 0.6 * fw, top - 0.35 * fh, cx + 0.6 * fw, top + 0.1 * fh);
+  }
+}
+// colour signature of some appearances: needs at least 3 measurements of clothes and of hair
+function lookSig(tracks) {
+  const c = new Float32Array(192), h = new Float32Array(192); let nc = 0, nh = 0;
+  for (const tr of tracks) for (const q of tr.pts) {
+    if (q.ch) { let s = 0; for (const v2 of q.ch) s += v2; if (s) { for (let i = 0; i < 192; i++) c[i] += q.ch[i] / s; nc++; } }
+    if (q.hh) { let s = 0; for (const v2 of q.hh) s += v2; if (s) { for (let i = 0; i < 192; i++) h[i] += q.hh[i] / s; nh++; } }
+  }
+  if (nc < 3 || nh < 3) return null;
+  const norm = (a, n) => { for (let i = 0; i < 192; i++) a[i] = Math.sqrt(a[i] / n); return a; };
+  return { c: norm(c, nc), h: norm(h, nh) };
+}
+const bcoef = (a, b) => { let s = 0; for (let i = 0; i < 192; i++) s += a[i] * b[i]; return s; };   // 1 = same colours
+// How much two groups of appearances look like the same person by clothes and hair (0..1), or 0 when
+// something clearly says no: very different face fingerprints, very different face size, or one well-seen
+// piece of one group that doesn't match the other.
+function lookScore(A, B, th) {
+  const a = A.sig || (A.sig = lookSig(A.tracks)), b = B.sig || (B.sig = lookSig(B.tracks));
+  if (!a || !b) return 0;
+  const base = Math.min(bcoef(a.c, b.c), bcoef(a.h, b.h));
+  if (base <= th) return base;
+  const fa = A.tracks.filter((t) => t.relN), fb = B.tracks.filter((t) => t.relN);
+  if (fa.length && fb.length) {
+    const avg = (ts) => { const m = new Float32Array(128); let n = 0; for (const t of ts) { for (let i = 0; i < 128; i++) m[i] += t.mean[i] * t.relN; n += t.relN; } for (let i = 0; i < 128; i++) m[i] /= n; return m; };
+    if (dist(avg(fa), avg(fb)) > 0.55) return 0;
+  }
+  const mw = (ts) => { const w = ts.flatMap((t) => t.pts.map((q) => q.w)).sort((x, y) => x - y); return w[w.length >> 1]; };
+  const wa = mw(A.tracks), wb = mw(B.tracks);
+  if (Math.max(wa, wb) / Math.min(wa, wb) > 1.8) return 0;
+  for (const [X, Y] of [[A, B], [B, A]]) for (const t of X.tracks) {
+    const ts = t._sig === undefined ? (t._sig = lookSig([t])) : t._sig;
+    if (ts && Math.min(bcoef(ts.c, Y.sig.c), bcoef(ts.h, Y.sig.h)) < th - 0.07) return 0;
+  }
+  return base;
 }
 // the head around a face box (hair and some surroundings help to recognise it from the side or back)
 function headRect(q) {
@@ -790,6 +887,8 @@ function updateHeads(t) {
   }
 }
 function coastLost(t) {
+  const seenNow = S.tracks.filter((o) => { const z = o.pts[o.pts.length - 1]; return z.t === t && !z.coast; });
+  const cIn = (o, r) => { const cx = o.x + o.w / 2, cy = o.y + o.h / 2; return cx > r.x && cx < r.x + r.w && cy > r.y && cy < r.y + r.h; };
   for (const tr of S.tracks) {
     if (!tr.head || tr.manual) continue;
     const q = tr.pts[tr.pts.length - 1];
@@ -798,6 +897,16 @@ function coastLost(t) {
     const H = tr.head, cx = Math.round((q.x - H.offX) * HGW), cy = Math.round((q.y - H.offY) * HGH);
     const m = matchNear(headGray, HGW, HGH, H.tpl0, H.tpl, H.w, H.h, cx, cy, Math.round(Math.max(H.w, H.h) * 0.6));
     if (m.s < 0.6) { tr.head = null; continue; }                     // not sure any more: stop following
+    // the face we follow is found by the detector again (as a new appearance): stop following, and
+    // remember they belong together, so one head doesn't get two blurs and two cards
+    const nb = { x: m.x / HGW + H.offX, y: m.y / HGH + H.offY, w: q.w, h: q.h };
+    const hit = seenNow.find((o) => { const z = o.pts[o.pts.length - 1]; return o !== tr && (iou(z, nb) > 0.3 || cIn(z, nb) || cIn(nb, z)); });
+    if (hit) {
+      tr.head = null;
+      const lastDet = tr.pts.slice().reverse().find((z) => !z.coast);
+      if (lastDet && hit.pts[0].t >= lastDet.t - 1e-6) S.links.push([lastDet, hit.pts[0]]);
+      continue;
+    }
     tr.pts.push({ t, x: m.x / HGW + H.offX, y: m.y / HGH + H.offY, w: q.w, h: q.h, s: 0.5, d: null, rel: false, coast: true });
     tr.lastT = t;
     if (m.s > 0.75) { const np = patch(headGray, HGW, m.x, m.y, H.w, H.h); for (let i = 0; i < H.tpl.length; i++) H.tpl[i] = 0.85 * H.tpl[i] + 0.15 * np[i]; }
@@ -831,7 +940,7 @@ const scanView = $('scanView'), sctx = scanView.getContext('2d');
 $('scanCancel').addEventListener('click', () => { S.cancel = true; });
 
 async function scan() {
-  S.cancel = false; S.tracks = []; S.people = []; S.camPath = []; nextTrackId = 1; prevSig = null;
+  S.cancel = false; S.tracks = []; S.links = []; S.people = []; S.camPath = []; nextTrackId = 1; prevSig = null;
   S.sampleDt = S.mode === 'quick' ? 0.4 : 0.2;
   S.noPlayGrab = false;
   const longSide = S.mode === 'thorough' ? 1280 : 1024;
@@ -844,7 +953,7 @@ async function scan() {
   if (!times.length) times.push(0);
   const t0 = performance.now();
   v.muted = true; v.playbackRate = 4;   // play forward quickly between scans
-  let lastT = -1, lastTileI = -99, tileEvery = 2;
+  let lastT = -1, lastTileI = -99, tileEvery = 2; const faceSizes = [];
   for (let i = 0; i < times.length; i++) {
     if (S.cancel) { v.pause(); v.playbackRate = 1; show('stepPick'); return; }
     if (times[i] <= lastT + 0.02) continue;   // already played past this one
@@ -853,10 +962,13 @@ async function scan() {
     dctx.drawImage(v, 0, 0, dcan.width, dcan.height);
     const cut = sceneCut();
     grayFrame();
-    const useTiles = S.mode === 'thorough' && i - lastTileI >= tileEvery;
-    const dets = await detectFrame(t, useTiles);
+    const smallFaces = S.mode !== 'quick' && faceSizes.length >= 5 && faceSizes.slice().sort((a, b) => a - b)[faceSizes.length >> 1] * dcan.width < 70;
+    const useTiles = S.mode === 'thorough' ? i - lastTileI >= tileEvery : smallFaces && i % 2 === 0;
+    const dets = await detectFrame(t, useTiles, useTiles && S.mode !== 'thorough');
+    for (const d of dets) { faceSizes.push(d.w); if (faceSizes.length > 60) faceSizes.shift(); }
     if (useTiles) { lastTileI = i; tileEvery = dets.tileOnly > 0 ? 2 : Math.min(5, tileEvery + 1); }
     assign(dets, t, cut);
+    measureColors(t);
     if (!cut) { coastLost(t); updateHeads(t); } else S.tracks.forEach((tr) => { tr.head = null; });
     // live view
     sctx.drawImage(dcan, 0, 0, scanView.width, scanView.height);
@@ -1024,7 +1136,7 @@ function enterEdit() {
   renderPeople();
   menuTrack = null; $('faceMenu').hidden = true;
   S.cardLimit = 24; S.briefLimit = 60; S.showBrief = false; S.blurMode = 'pick';
-  $('modeExcept').setAttribute('aria-pressed', 'false'); $('modePick').setAttribute('aria-pressed', 'true'); $('peopleUndo').hidden = true;
+  $('modeExcept').setAttribute('aria-pressed', 'false'); $('modePick').setAttribute('aria-pressed', 'true'); $('peopleUndo').hidden = true; $('samePanel').hidden = true;
   manualCount = 0; if (follow) follow.cancel = true; setPlacing(false);
   show('stepEdit');
   // jump to the first face, if any
@@ -1110,6 +1222,39 @@ document.querySelectorAll('[data-quality]').forEach((b) => b.addEventListener('c
 function togglePerson(p) {
   p.selected = !p.selected; p.touched = true; p.tracks.forEach((t) => t.override = null);
   renderPeople(); drawPreview(); updateExportHint();
+  suggestSame(p);
+}
+// Other cards with the same clothes and hair that are never on screen together with this person:
+// probably the same person. Shown as a suggestion you confirm, never changed on their own.
+function suggestSame(p) {
+  const panel = $('samePanel');
+  const cands = S.people.filter((q) => q !== p && !q.manual && q.selected !== p.selected && !(p.notSame && p.notSame.has(q)) && !p.tracks.some((a) => q.tracks.some((b) => tracksOverlap(a, b))))
+    .map((q) => [lookScore(p, q, 0.82), q]).filter(([sc]) => sc > 0.82).sort((a, b) => b[0] - a[0]).slice(0, 12).map(([, q]) => q);
+  if (!cands.length) { panel.hidden = true; return; }
+  const picked = new Set(cands);
+  $('sameText').innerHTML = `<b>Same person?</b> These ${cands.length === 1 ? 'card has' : `${cands.length} cards have`} the same clothes and hair as ${p.label}. Untick any that are someone else; the rest become one card.`;
+  const box = $('sameCards'); box.innerHTML = '';
+  for (const q of cands) {
+    const b = document.createElement('button'); b.className = 'person'; b.style.padding = '3px'; b.setAttribute('aria-pressed', 'true');
+    b.innerHTML = `<img alt="" src="${q.thumb}"><div class="meta">${q.label}</div>`;
+    b.addEventListener('click', () => { if (picked.has(q)) picked.delete(q); else picked.add(q); b.setAttribute('aria-pressed', String(picked.has(q))); });
+    box.appendChild(b);
+  }
+  $('sameYes').textContent = p.selected ? 'Same person: blur these too' : 'Same person: keep visible too';
+  const notSame = (q) => { (p.notSame || (p.notSame = new Set())).add(q); (q.notSame || (q.notSame = new Set())).add(p); };
+  $('sameYes').onclick = () => {
+    for (const q of cands) if (!picked.has(q)) notSame(q);           // you said: someone else. Don't ask again.
+    for (const q of picked) {                                         // you said: the same person. Join the cards.
+      q.tracks.forEach((tr) => { tr.person = p; tr.override = null; });
+      p.tracks.push(...q.tracks); p.time += q.time;
+      if (q.notSame) q.notSame.forEach((x) => { if (x !== p) notSame(x); });
+      const i = S.people.indexOf(q); if (i >= 0) S.people.splice(i, 1);
+    }
+    p.tracks.sort((a, b) => a.pts[0].t - b.pts[0].t); p.first = p.tracks[0].pts[0].t; p.sig = null; p.touched = true;
+    panel.hidden = true; renderPeople(); drawPreview(); updateExportHint();
+  };
+  $('sameNo').onclick = () => { cands.forEach(notSame); panel.hidden = true; };
+  panel.hidden = false;
 }
 
 function updateExportHint() {
@@ -1506,7 +1651,7 @@ function setBlurMode(m) {
   S.blurMode = m;
   $('modeExcept').setAttribute('aria-pressed', String(m === 'except')); $('modePick').setAttribute('aria-pressed', String(m === 'pick'));
   S.people.forEach((p) => { if (!p.manual) { p.selected = m === 'except'; p.touched = false; p.tracks.forEach((t) => t.override = null); } });
-  $('peopleUndo').hidden = true;
+  $('peopleUndo').hidden = true; $('samePanel').hidden = true;
   renderPeople(); drawPreview(); updateExportHint();
 }
 $('modeExcept').addEventListener('click', () => setBlurMode('except'));
